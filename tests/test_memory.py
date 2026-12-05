@@ -181,7 +181,17 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             "VAULT_PATH": root, "PUBLIC_BASE_URL": origin,
             "GITHUB_OWNER_ID": "123", "GITHUB_CLIENT_ID": "fixture",
             "GITHUB_CLIENT_SECRET": "fixture", "MCP_SIGNING_KEY": "a" * 64,
-            "MCP_CLIENT_REDIRECT_URIS": json.dumps(["https://chatgpt.com/connector/oauth/*"]),
+            "MCP_CLIENT_REDIRECT_URIS": json.dumps([
+                "https://chatgpt.com/connector_platform_oauth_redirect",
+                "https://chatgpt.com/connector/oauth/*",
+                "https://claude.ai/api/mcp/auth_callback",
+                "https://oauth-redirect.googleusercontent.com/r/*",
+                "https://oauth-redirect.googleusercontent.com/a/*",
+                "https://oauth-redirect-sandbox.googleusercontent.com/r/*",
+                "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
+                "https://oauth-redirect-test.googleusercontent.com/r/*",
+                "https://oauth-redirect-test.googleusercontent.com/a/*",
+            ]),
         }):
             from fastmcp import settings
 
@@ -198,20 +208,55 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 metadata = await client.get("/.well-known/oauth-authorization-server")
                 self.assertIn("S256", metadata.json()["code_challenge_methods_supported"])
                 registration = metadata.json()["registration_endpoint"]
-                rejected = await client.post(registration, json={"redirect_uris": ["https://example.org/cb"]})
-                self.assertGreaterEqual(rejected.status_code, 400)
-                allowed = await client.post(registration, json={
-                    "redirect_uris": ["https://chatgpt.com/connector/oauth/test"],
+                registration_options = {
                     "token_endpoint_auth_method": "none",
                     "grant_types": ["authorization_code", "refresh_token"],
                     "response_types": ["code"],
+                }
+                for redirect_uri in (
+                    "https://claude.ai/api/mcp/auth_callback",
+                    "https://chatgpt.com/connector_platform_oauth_redirect",
+                ):
+                    with self.subTest(redirect_uri=redirect_uri):
+                        response = await client.post(registration, json={
+                            **registration_options, "redirect_uris": [redirect_uri],
+                        })
+                        self.assertEqual(response.status_code, 201, response.text)
+                google_redirects = [
+                    f"https://oauth-redirect{suffix}.googleusercontent.com/{path}/user_bound_custom-mcp-fixture"
+                    for path in ("r", "a") for suffix in ("", "-sandbox", "-test")
+                ]
+                google_registration = {
+                    **registration_options,
+                    "client_name": "Google",
+                    "token_endpoint_auth_method": "client_secret_post",
+                    "redirect_uris": google_redirects,
+                }
+                google = await client.post(registration, json=google_registration)
+                self.assertEqual(google.status_code, 201, google.text)
+                self.assertEqual(google.json()["redirect_uris"], google_redirects)
+                mixed_redirects = await client.post(registration, json={
+                    **google_registration, "redirect_uris": [*google_redirects, "https://example.org/cb"],
                 })
-                self.assertEqual(allowed.status_code, 201, allowed.text)
+                self.assertEqual(mixed_redirects.status_code, 400)
+                self.assertEqual(mixed_redirects.json()["error"], "invalid_redirect_uri")
+                for redirect_uri in (
+                    "https://example.org/cb",
+                    "https://claude.ai/api/mcp/other_callback",
+                    "https://oauth-redirect.googleusercontent.com/other/test",
+                ):
+                    with self.subTest(redirect_uri=redirect_uri):
+                        response = await client.post(registration, json={
+                            **registration_options, "redirect_uris": [redirect_uri],
+                        })
+                        self.assertGreaterEqual(response.status_code, 400)
                 invalid_host = await client.get("/.well-known/oauth-authorization-server", headers={"Host": "other.test"})
                 self.assertEqual(invalid_host.status_code, 400)
 
                 # Complete the client-side PKCE flow with only GitHub's network calls mocked.
                 callback = "https://chatgpt.com/connector/oauth/test"
+                allowed = await client.post(registration, json={**registration_options, "redirect_uris": [callback]})
+                self.assertEqual(allowed.status_code, 201, allowed.text)
                 client_id = allowed.json()["client_id"]
                 proof = "local-test-code-verifier-" + "v" * 43
                 challenge = base64.urlsafe_b64encode(hashlib.sha256(proof.encode()).digest())

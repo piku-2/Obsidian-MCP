@@ -8,7 +8,7 @@ Obsidian の Vault を MCP クライアントから検索・読み書きでき�
 
 CouchDB は `127.0.0.1:15984` で待ち受けます。端末からの HTTPS 接続には `sudo tailscale serve --bg --https=8458 http://127.0.0.1:15984` を使います。Tailscale Serve が表示する HTTPS URL を使い、各端末では既存の同期への参加を選んで、サーバーのノートを取得します。データベース名は `memory` です。サーバー側の接続設定と初回同期前のバックアップは `.livesync-state/` にあります。 [LiveSync のセットアップ手順](https://github.com/vrtmrz/obsidian-livesync/blob/main/docs/quick_setup.md)
 
-ChatGPT Chat で書き込む場合は、最初に Web 版の Business または Enterprise/Edu ワークスペースでカスタム MCP を利用できることを確認してください。Codex はローカル・リモート両方に対応します。Claude のクラウド版は認証付きの公開 HTTPS URL、Gemini CLI はローカルまたはリモートを使えます。Gemini Web・モバイルのカスタム MCP は Google の提供条件に従います。 [ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) · [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) · [Gemini Apps](https://support.google.com/gemini/answer/17209137?hl=en)
+ChatGPT、Claude、Gemini の Web アプリからは公開 HTTPS 経由で接続できます。Vault と同じ PC では Antigravity CLI、Gemini CLI、Claude Code からローカル接続できます。Codex はローカルとリモートの両方に対応します。 [Codex の MCP 設定](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
 ## 手元の Vault を使う
 
@@ -33,6 +33,29 @@ uv run --no-project --with-requirements /opt/obsidian-mcp/requirements.txt pytho
 ~~~
 
 接続したら、既存ノートの題名で `search` を試してください。`fetch` が返す Obsidian リンクには Vault のフォルダー名を使います。Obsidian に登録した名前が異なる場合は、クライアントの環境変数 `OBSIDIAN_VAULT_NAME` で指定できます。
+
+### Antigravity CLI・Gemini CLI・Claude Code
+
+利用するクライアントのコマンドを実行し、起動後に `/mcp`（Gemini CLI では `/mcp list`）で `obsidian` を確認します。別の端末では `uv`、リポジトリ、同期済み Vault のパスをその端末の絶対パスに置き換えてください。
+
+~~~sh
+# Antigravity CLI
+agy mcp add --type stdio obsidian -- /usr/bin/uv run --no-project \
+  --with-requirements /opt/obsidian-mcp/requirements.txt \
+  python /opt/obsidian-mcp/server.py --stdio /opt/memory
+
+# Gemini CLI
+gemini mcp add --scope user --transport stdio obsidian /usr/bin/uv run -- --no-project \
+  --with-requirements /opt/obsidian-mcp/requirements.txt \
+  python /opt/obsidian-mcp/server.py --stdio /opt/memory
+
+# Claude Code
+claude mcp add --scope user --transport stdio obsidian -- /usr/bin/uv run --no-project \
+  --with-requirements /opt/obsidian-mcp/requirements.txt \
+  python /opt/obsidian-mcp/server.py --stdio /opt/memory
+~~~
+
+[Antigravity CLI の MCP 設定](https://antigravity.google/docs/cli/mcp/) · [Gemini CLI の MCP 設定](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) · [Claude Code の MCP 設定](https://code.claude.com/docs/en/mcp)
 
 ## リモートから接続する
 
@@ -84,7 +107,7 @@ openssl rand -hex 32
 1. GitHub の設定から [OAuth App](https://github.com/settings/developers) を新規作成します。Homepage URL は https://memory.example.net、Authorization callback URL は https://memory.example.net/auth/callback とし、実際のドメインに置き換えます。発行された Client ID と Client Secret を控えます。
 2. curl -fsS https://api.github.com/users/自分のユーザー名 で表示される JSON の数値 id を確認します。
 3. .env の MCP_UID / MCP_GID、MCP_DOMAIN / PUBLIC_BASE_URL、GITHUB_OWNER_ID、GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET、MCP_SIGNING_KEY を設定します。MCP_SIGNING_KEY は前節の openssl の出力を入れます。秘密情報の保存先は .env です。ノート、バックアップ、OAuth 状態はリポジトリの外に置きます。
-4. MCP_CLIENT_REDIRECT_URIS には接続する MCP クライアントの OAuth コールバックを JSON 配列で指定します。初期値には ChatGPT の固定コールバックと、設定時に発行される ID 付きコールバックのパターンが入っています。ChatGPT の管理画面で正確なコールバック URL を確認できたら、その URL に絞ってサービスを再作成できます。GitHub 側に登録するコールバックは手順 1 の /auth/callback です。[OpenAI の OAuth 仕様](https://developers.openai.com/plugins/build/auth)
+4. `MCP_CLIENT_REDIRECT_URIS` には MCP クライアントの OAuth コールバックを JSON 配列で指定します。`.env.example` には ChatGPT、Claude、Gemini Apps のコールバックを記載しています。Gemini Apps は自動登録時に本番・sandbox・test のコールバック計 6 件をまとめて送信するため、既存の `.env` では 6 件すべてを追加してください。個別のコールバック URL に絞る場合は、クライアントが登録時に送る URL をすべて指定します。GitHub 側に登録するコールバックは手順 1 の `/auth/callback` です。 [OpenAI の OAuth 仕様](https://developers.openai.com/plugins/build/auth) · [Claude の接続手順](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Gemini Apps の OAuth 仕様](https://developers.google.com/connected-apps/mcp/oauth)
 
 ~~~sh
 docker compose config --quiet
@@ -94,9 +117,9 @@ docker compose up -d
 docker compose logs --tail=100 mcp https
 ~~~
 
-設定を変えた後は docker compose up -d --force-recreate mcp を実行します。OAuth 設定ファイルを共有する場合は .env.example を使います。docker compose config の通常出力には秘密値が含まれ得るため、確認時は --quiet を使ってください。
+設定を変えた後は、Docker 構成なら `docker compose up -d --force-recreate mcp`、systemd 構成なら `systemctl --user restart obsidian-mcp.service` を実行します。OAuth 設定ファイルを共有する場合は `.env.example` を使います。`docker compose config` の通常出力には秘密値が含まれ得るため、確認時は `--quiet` を使ってください。
 
-## 3. ChatGPT・PC・スマホから接続する
+## 3. ChatGPT・Claude・Gemini からリモート接続する
 
 モバイル回線など自宅の外から、証明書と認証を確認します。
 
@@ -111,7 +134,8 @@ curl -fsS "$BASE/.well-known/oauth-authorization-server"
 /mcp が 401 を返し、WWW-Authenticate に protected resource の URL が出ることを確認します。2 個のメタデータ URL は JSON を返します。resource が公開 URL の /mcp で終わり、OAuth のメタデータに S256 と registration_endpoint があることを確認します。
 
 - **ChatGPT Web / PC** — Plugins → ＋ → Add custom MCP server で公開 URL の /mcp と OAuth を選びます。クライアント登録は DCR（自動登録）を使います。GitHub OAuth App の Client ID / Secret はサーバーの .env に設定済みなので、ChatGPT 側の静的クライアント資格情報は空欄にします。追加・インストール後、新しい会話でプラグインを選び、ツールの初回実行時に自分の GitHub アカウントで認可します。書き込みを含む Custom MCP は、Business または Enterprise/Edu の ChatGPT Web が対象です。Pro では読み取り・取得に制限されます。ワークスペース制限も確認してください。[OpenAI の接続手順と対応範囲](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
-- **スマホ** — ChatGPT のモバイルアプリでの Custom MCP 接続は公式案内では対象外です。iOS / Android では Claude の Remote MCP コネクタを利用できます。Claude Web の Customize → Connectors → Add → Custom → Web で同じ /mcp URL を登録し、OAuth クライアントは Register automatically を選びます。Claude 用に https://claude.ai/api/mcp/auth_callback を MCP_CLIENT_REDIRECT_URIS に追加して MCP を再作成します。接続したアカウントでスマホの Claude を開き、コネクタを選択して検索・追記を確認します。モバイルでの追加機能はベータのため、Web での登録から始めます。利用環境の Claude でこの接続を実機検証してください。[Claude の接続手順](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)
+- **Claude Web / Desktop / モバイル** — Claude Web の Customize → Connectors → Add からカスタムコネクタを追加し、公開 `/mcp` URL を登録します。認証方式は OAuth、クライアントは Automatic registration (DCR) を選びます。Connect を押して本人の GitHub アカウントで認可します。同じ Claude アカウントの Desktop や iOS / Android でも会話からコネクタを選べます。 [Claude の接続手順](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Claude での利用方法](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)
+- **Gemini Web / モバイル** — Gemini Web の Settings → Connected Apps → Custom apps で公開 `/mcp` URL を追加し、Next から本人の GitHub アカウントで認可します。OAuth クライアントは自動登録されます。追加後は Web またはモバイルの会話で `@` から選択できます。Google の現行要件は米国内の 18 歳以上、個人 Google アカウント、履歴オン、英語です。 [Gemini Apps の接続手順と利用条件](https://support.google.com/gemini/answer/17209137?hl=en)
 - **その他の MCP クライアント** — Streamable HTTP と OAuth 2.1（PKCE・DCR）対応のクライアントを使い、公開 URL の /mcp を指定します。そのクライアントのコールバック URL を許可リストに追加してください。Obsidian アプリで直接使う場合の端末間同期は別途設定します。
 
 ### 最初の接続確認
