@@ -1,2 +1,134 @@
-# Obsidian-MCP
-# Obsidian-MCP
+# Obsidian MCP
+
+自宅の Arch Linux で動く個人専用の Markdown 保管庫です。FastMCP の Streamable HTTP を Caddy の HTTPS 経由で公開し、設定した GitHub ユーザー ID の本人だけが利用できます。コードは ~/obsidian-mcp、ノートは /opt/memory、OAuth の状態は /opt/obsidian-mcp-state、バックアップは既定で /opt/memory-backups に置きます。
+
+## 1. Arch Linux で準備する
+
+この実装を既存の ~/obsidian-mcp に取り込んでから実行します。添付の Git パッチを使う場合は、そのパッチをサーバーに転送し、先に git apply --check で確認してから git apply で適用します。ZIP を使う場合は別フォルダーに展開し、既存ファイルと比較して取り込みます。
+
+次のコマンドは、Docker と Docker Compose が未導入なら導入し、Docker を起動します。既に稼働している場合は docker info と docker compose version で動作を確認してください。以降は Docker を利用できるサーバーユーザーで実行します。標準の Docker ソケットへの接続権限にはホストの管理者相当の権限があるため、自分で管理するアカウントに限って付与してください。
+
+~~~sh
+sudo pacman -S --needed docker docker-compose
+sudo systemctl enable --now docker.service
+docker info
+docker compose version
+~~~
+
+Vault が新規の場合だけ sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /opt/memory で作ります。既存の Vault は Git 管理の外に置き、所有権・アクセス権を維持し、MCP_UID と MCP_GID に指定するユーザーで必要な読み書きができるか先に確認します。MCP が作るファイルとディレクトリは原則そのユーザー専用です。
+
+~~~sh
+sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" \
+  /opt/obsidian-mcp-state /opt/memory-backups
+cd ~/obsidian-mcp
+(umask 077; cp -n .env.example .env)
+id -u
+id -g
+openssl rand -hex 32
+~~~
+
+公開用ドメインの A/AAAA をサーバーへ向け、TCP 80 と 443 を Caddy に届けます。動的 IP の場合は DDNS を利用できます。自宅回線が CGNAT 配下で外部から到達できない場合は、公開 HTTPS を提供する既存のリバースプロキシやトンネルが必要です。その場合も GitHub と MCP の OAuth URL には同じ公開ホスト名を使います。同梱の Caddy 構成は 80/443 を直接利用できる場合向けです。アプリ本体の 8000 番はホストへ公開されません。[Caddy の HTTPS 設定](https://caddyserver.com/docs/automatic-https)
+
+## 2. GitHub OAuth と .env を設定する
+
+1. GitHub の設定から [OAuth App](https://github.com/settings/developers) を新規作成します。Homepage URL は https://memory.example.net、Authorization callback URL は https://memory.example.net/auth/callback とし、実際のドメインに置き換えます。発行された Client ID と Client Secret を控えます。
+2. curl -fsS https://api.github.com/users/自分のユーザー名 で表示される JSON の数値 id を確認します。
+3. .env の MCP_UID / MCP_GID、MCP_DOMAIN / PUBLIC_BASE_URL、GITHUB_OWNER_ID、GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET、MCP_SIGNING_KEY を設定します。MCP_SIGNING_KEY は前節の openssl の出力を入れます。秘密情報の保存先は .env です。ノート、バックアップ、OAuth 状態はリポジトリの外に置きます。
+4. MCP_CLIENT_REDIRECT_URIS には接続する MCP クライアントの OAuth コールバックを JSON 配列で指定します。初期値には ChatGPT の固定コールバックと、設定時に発行される ID 付きコールバックのパターンが入っています。ChatGPT の管理画面で正確なコールバック URL を確認できたら、その URL に絞ってサービスを再作成できます。GitHub 側に登録するコールバックは手順 1 の /auth/callback です。[OpenAI の OAuth 仕様](https://developers.openai.com/plugins/build/auth)
+
+~~~sh
+docker compose config --quiet
+docker compose build mcp
+docker compose run --rm --no-deps mcp python -m unittest discover -s tests -v
+docker compose up -d
+docker compose logs --tail=100 mcp https
+~~~
+
+設定を変えた後は docker compose up -d --force-recreate mcp を実行します。OAuth 設定ファイルを共有する場合は .env.example を使います。docker compose config の通常出力には秘密値が含まれ得るため、確認時は --quiet を使ってください。
+
+## 3. ChatGPT・PC・スマホから接続する
+
+モバイル回線など自宅の外から、証明書と認証を確認します。
+
+~~~sh
+BASE=https://memory.example.net
+curl -si "$BASE/mcp"
+curl -fsS "$BASE/.well-known/oauth-protected-resource/mcp"
+curl -fsS "$BASE/.well-known/oauth-authorization-server"
+~~~
+
+/mcp が 401 を返し、WWW-Authenticate に protected resource の URL が出ることを確認します。2 個のメタデータ URL は JSON を返します。resource が公開 URL の /mcp で終わり、OAuth のメタデータに S256 と registration_endpoint があることを確認します。
+
+- **ChatGPT Web / PC** — Plugins → ＋ → Add custom MCP server で公開 URL の /mcp と OAuth を選びます。クライアント登録は DCR（自動登録）を使います。GitHub OAuth App の Client ID / Secret はサーバーの .env に設定済みなので、ChatGPT 側の静的クライアント資格情報は空欄にします。追加・インストール後、新しい会話でプラグインを選び、ツールの初回実行時に自分の GitHub アカウントで認可します。書き込みを含む Custom MCP は、Business または Enterprise/Edu の ChatGPT Web が対象です。Pro では読み取り・取得に制限されます。ワークスペース制限も確認してください。[OpenAI の接続手順と対応範囲](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+- **スマホ** — ChatGPT のモバイルアプリでの Custom MCP 接続は公式案内では対象外です。iOS / Android では Claude の Remote MCP コネクタを利用できます。Claude Web の Customize → Connectors → Add → Custom → Web で同じ /mcp URL を登録し、OAuth クライアントは Register automatically を選びます。Claude 用に https://claude.ai/api/mcp/auth_callback を MCP_CLIENT_REDIRECT_URIS に追加して MCP を再作成します。接続したアカウントでスマホの Claude を開き、コネクタを選択して検索・追記を確認します。モバイルでの追加機能はベータのため、Web での登録から始めます。利用環境の Claude でこの接続を実機検証してください。[Claude の接続手順](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)
+- **その他の MCP クライアント** — Streamable HTTP と OAuth 2.1（PKCE・DCR）対応のクライアントを使い、公開 URL の /mcp を指定します。そのクライアントのコールバック URL を許可リストに追加してください。Obsidian アプリで直接使う場合の端末間同期は別途設定します。
+
+### 最初の接続確認
+
+最初は検証用の一時ノートだけを使います。
+
+1. write_note で mcp-check/接続確認.md を作成し、search と fetch で読みます。
+2. fetch が返す revision を使い、append_note、move_note の順に実行します。変更のたびに新しい revision を使います。
+3. trash_note の trash_id を控え、restore_note で元に戻します。
+4. 下の手順で保護ノートを作成し、追記が成功すること、上書き・移動・削除が拒否されることを確認します。
+5. 自分以外の GitHub アカウントを使った検証では、認証後も /mcp のツールを呼び出せないことを確認します。
+
+## 4. ノート操作と保護
+
+| ツール | 操作 |
+| --- | --- |
+| search | ファイル名と本文を部分一致で検索。大小文字を区別しません |
+| fetch | 相対パスで本文、revision、保護状態を取得 |
+| write_note | 相対パスで新規作成。既存ノートの上書きには revision が必要 |
+| append_note | revision を指定して段落を追記。保護ノートにも使用可能 |
+| move_note | revision を指定して移動・改名。移動先の既存ファイルは拒否 |
+| trash_note | revision を指定してゴミ箱に移動し、trash_id を返す |
+| restore_note | trash_id で元のパスへ復元。元のパスが使用中なら拒否 |
+
+保護するノートには、Vault の所有者が Obsidian またはサーバー上で次のプロパティを設定します。設定する場所は Vault 内の任意の .md です。訂正時は日付、訂正する元の記録、正しい内容を新しい段落に追記します。
+
+~~~markdown
+---
+type: fact
+policy: append-only
+---
+
+- ここに確認済みの事実を書く。
+~~~
+
+MCP で保護ノートを上書き・移動・削除すると拒否されます。新規の保護設定も所有者の直接操作で行います。追記後は元のバイト列が保たれます。保護の適用範囲は MCP 経由の操作です。ファイルに直接書き込めるユーザーは保護プロパティを編集できます。
+
+ツールで扱うのは UTF-8 の Markdown（1 ファイル 1 MiB まで）です。.obsidian 内では Markdown のみ扱えます。絶対パス、親フォルダー参照、リンク、内部管理ディレクトリは拒否されます。新規作成・移動先の親フォルダーは必要に応じて作成されます。移動後に Obsidian の WikiLink や相対リンクを更新してください。同じ Vault でファイルを直接編集する場合は、MCP 書き込みと時間を分けてください。MCP とバックアップ同士はロックを共有しますが、直接編集するアプリはそのロックに参加しません。Vault へ書き込める OS ユーザーも信頼境界に含まれます。
+
+## 5. バックアップと定期実行
+
+添付、.obsidian 設定、MCP ゴミ箱を含む日次スナップショットを作成します。Git 管理情報・リンク・特殊ファイルは対象外です。成功したバックアップの後に、このジョブが命名した 30 日より古いアーカイブを整理します。別ディスクへ保存する場合は .env の MCP_BACKUP_DIR にその絶対パスを設定し、MCP_UID / MCP_GID で読み書きできるようにします。
+
+~~~sh
+docker compose run --rm --no-deps backup
+install -d ~/.config/systemd/user
+install -m 0644 systemd/obsidian-memory-backup.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now obsidian-memory-backup.timer
+systemctl --user list-timers obsidian-memory-backup.timer
+~~~
+
+タイマーは JST 毎日 03:30 です。ログアウト中も動かす場合は sudo loginctl enable-linger "$(id -un)" を設定します。systemd のサービスは ~/obsidian-mcp を指定しています。別の場所にチェックアウトした場合はサービスの WorkingDirectory を変更してください。実行結果は journalctl --user -u obsidian-memory-backup.service で確認できます。
+
+### アーカイブからの復旧
+
+先に空の検証先へ展開し、内容を確認します。次の例では /opt/memory-backups のアーカイブを使い、現在の Vault をコンテナにマウントせずに復旧確認します。
+
+~~~sh
+BACKUPS=/opt/memory-backups
+ARCHIVE=memory-YYYYMMDDTHHMMSSZ-XXXXXXXX.tar.gz
+CHECK_DIR=$(mktemp -d)
+IMAGE=$(docker compose images -q mcp)
+test -n "$IMAGE" && docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$BACKUPS,target=/backups,readonly" \
+  --mount "type=bind,source=$CHECK_DIR,target=/check" \
+  "$IMAGE" python backup.py restore "/backups/$ARCHIVE" /check/restored
+ls -la "$CHECK_DIR/restored"
+~~~
+
+本番へ反映する場合は MCP と直接編集するクライアントを停止し、現在の Vault を別の場所に保存してから、確認済みの復旧ファイルを反映します。MCP が必要とするアクセス権を確認してから再起動します。

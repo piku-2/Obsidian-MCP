@@ -1,0 +1,61 @@
+services:
+  mcp:
+    build: .
+    restart: unless-stopped
+    user: "${MCP_UID:?Set MCP_UID}:${MCP_GID:?Set MCP_GID}"
+    env_file: .env
+    environment:
+      VAULT_PATH: /vault
+      FASTMCP_HOME: /oauth
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: /opt/memory
+        target: /vault
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/obsidian-mcp-state
+        target: /oauth
+        bind:
+          create_host_path: false
+  https:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      MCP_DOMAIN: "${MCP_DOMAIN:?Set MCP_DOMAIN}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+  backup:
+    profiles: [maintenance]
+    build: .
+    user: "${MCP_UID:?Set MCP_UID}:${MCP_GID:?Set MCP_GID}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: ["python", "backup.py", "backup", "/vault", "/backups"]
+    volumes:
+      - type: bind
+        source: /opt/memory
+        target: /vault
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MCP_BACKUP_DIR:-/opt/memory-backups}"
+        target: /backups
+        bind:
+          create_host_path: false
+
+volumes:
+  caddy-data:
+  caddy-config:

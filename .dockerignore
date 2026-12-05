@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!server.py
+!vault.py
+!backup.py
+!tests/
+!tests/test_memory.py

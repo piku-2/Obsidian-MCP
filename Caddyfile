@@ -1,0 +1,12 @@
+{$MCP_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Cache-Control no-store
+	}
+	request_body {
+		max_size 8MB
+	}
+	reverse_proxy mcp:8000
+}

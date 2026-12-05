@@ -1,0 +1,233 @@
+import base64
+import hashlib
+import json
+import os
+import re
+import tempfile
+import unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AccessToken, OAuthProxy
+from fastmcp.server.auth.providers.github import GitHubTokenVerifier
+
+from backup import backup, restore
+from server import OwnerTokenVerifier, build_app, make_tools
+from vault import Vault, VaultError
+
+
+class VaultTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "memory"
+        self.root.mkdir()
+        self.vault = Vault(self.root)
+
+    def test_protected_note_keeps_original_bytes(self):
+        path = "事実.md"
+        original = b"\xef\xbb\xbf---\r\npolicy: 'append-only' # owner approved\r\n---\r\nOriginal\r\n"
+        (self.root / path).write_bytes(original)
+        rev = self.vault.read(path)["revision"]
+        with self.assertRaises(VaultError):
+            self.vault.write(path, "replacement", rev)
+        with self.assertRaises(VaultError):
+            self.vault.move(path, "elsewhere.md", rev)
+        with self.assertRaises(VaultError):
+            self.vault.trash(path, rev)
+        self.assertTrue(self.vault.read(path)["append_only"])
+        self.vault.append(path, "訂正 2026-12-05", rev)
+        self.assertEqual((self.root / path).read_bytes(), original + "\n\n訂正 2026-12-05".encode())
+        with self.assertRaises(VaultError):
+            self.vault.append(path, "retry", rev)
+        with self.assertRaises(VaultError):
+            self.vault.write("new.md", "---\npolicy: append-only\n---")
+        unfinished = self.root / "unfinished.md"
+        unfinished.write_text("---\npolicy: append-only", encoding="utf-8")
+        with self.assertRaises(VaultError):
+            self.vault.append("unfinished.md", "---", self.vault.read("unfinished.md")["revision"])
+
+    def test_note_lifecycle_and_collision(self):
+        first = self.vault.write("notes/メモ.md", "Hello World")
+        with self.assertRaises(VaultError):
+            self.vault.write("notes/メモ.md", "overlap")
+        rev = self.vault.write("notes/メモ.md", "Hello Again", first["revision"])["revision"]
+        self.assertEqual(self.vault.search("aGaIn")["results"][0]["id"], "notes/メモ.md")
+        with self.assertRaises(VaultError):
+            self.vault.trash("notes/メモ.md", first["revision"])
+        self.vault.move("notes/メモ.md", "projects/メモ.md", rev)
+        deleted = self.vault.trash("projects/メモ.md", rev)["trash_id"]
+        self.assertEqual(self.vault.search("Hello")["results"], [])
+        blocker = self.vault.write("projects/メモ.md", "keep")["revision"]
+        with self.assertRaises(VaultError):
+            self.vault.restore(deleted)
+        self.vault.trash("projects/メモ.md", blocker)
+        self.assertEqual(self.vault.restore(deleted)["revision"], rev)
+        self.assertEqual(self.vault.read("projects/メモ.md")["text"], "Hello Again")
+
+    def test_restricted_paths(self):
+        for path in ("../x.md", "/x.md", "C:/x.md", r"..\x.md", ".git/a.md",
+                     "nested/.memory-mcp/a.md", ".trash/a.md", "file.json", "a//b.md"):
+            with self.subTest(path=path), self.assertRaises(VaultError):
+                self.vault.write(path, "content")
+        self.vault.write(".obsidian/note.md", "Markdown")
+        self.assertEqual(self.vault.read(".obsidian/note.md")["text"], "Markdown")
+
+    def test_hard_link_is_rejected(self):
+        outside = self.root.parent / "outside.md"
+        outside.write_text("outside", encoding="utf-8")
+        (self.root / "link.md").hardlink_to(outside)
+        with self.assertRaises(VaultError):
+            self.vault.read("link.md")
+        self.assertEqual(self.vault.search("outside")["results"], [])
+
+    @unittest.skipUnless(os.name == "posix" or os.getenv("TEST_WINDOWS_SYMLINKS"), "Symlink permission required")
+    def test_directory_and_file_symlinks_are_rejected(self):
+        outside = self.root.parent
+        (outside / "outside.md").write_text("outside", encoding="utf-8")
+        (self.root / "external").symlink_to(outside, target_is_directory=True)
+        (self.root / "link.md").symlink_to(outside / "outside.md")
+        for path in ("external/outside.md", "link.md"):
+            with self.assertRaises(VaultError):
+                self.vault.read(path)
+        self.assertEqual(self.vault.search("outside")["results"], [])
+
+    def test_backup_and_restore_includes_trash_and_attachments(self):
+        deleted = self.vault.trash("trash.md", self.vault.write("trash.md", "recover")["revision"])
+        (self.root / "image.png").write_bytes(b"image")
+        (self.root / ".obsidian").mkdir()
+        (self.root / ".obsidian" / "app.json").write_text("{}", encoding="utf-8")
+        backups = self.root.parent / "backups"
+        backups.mkdir()
+        old = backups / "memory-20200101T000000Z-old.tar.gz"
+        old.touch()
+        os.utime(old, (0, 0))
+        archive = backup(self.root, backups)
+        self.assertFalse(old.exists())
+        restored = restore(archive, self.root.parent / "restored")
+        self.assertEqual((restored / "image.png").read_bytes(), b"image")
+        self.assertEqual((restored / ".obsidian" / "app.json").read_text(), "{}")
+        restored_vault = Vault(restored)
+        restored_vault.restore(deleted["trash_id"])
+        self.assertEqual(restored_vault.read("trash.md")["text"], "recover")
+        with self.assertRaises(FileExistsError):
+            restore(archive, restored)
+
+
+class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tools_over_mcp(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"OBSIDIAN_VAULT_NAME": "memory"}):
+            async with Client(make_tools(Vault(root), None)) as client:
+                self.assertEqual({tool.name for tool in await client.list_tools()}, {
+                    "search", "fetch", "write_note", "append_note", "move_note",
+                    "trash_note", "restore_note",
+                })
+                await client.call_tool("write_note", {"path": "test.md", "text": "日本語"})
+                found = await client.call_tool("search", {"query": "日本"})
+                self.assertEqual(found.data["results"][0]["id"], "test.md")
+                read = await client.call_tool("fetch", {"id": "test.md"})
+                self.assertEqual(read.data["text"], "日本語")
+                with self.assertRaises(ToolError):
+                    await client.call_tool("trash_note", {"path": "test.md", "expected_revision": "stale"})
+
+    async def test_owner_check_rejects_other_github_users(self):
+        auth = OwnerTokenVerifier("123")
+        with patch.object(GitHubTokenVerifier, "verify_token", new_callable=AsyncMock) as upstream:
+            upstream.return_value = AccessToken(token="fixture", client_id="fixture", scopes=["read:user"],
+                                                claims={"sub": "456", "login": "similar-name"})
+            self.assertIsNone(await auth.verify_token("fixture"))
+            upstream.return_value.claims["sub"] = "123"
+            self.assertIsNotNone(await auth.verify_token("fixture"))
+
+    async def test_http_metadata_and_unauthenticated_requests(self):
+        origin = "https://memory.example.net"
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+            "VAULT_PATH": root, "PUBLIC_BASE_URL": origin,
+            "GITHUB_OWNER_ID": "123", "GITHUB_CLIENT_ID": "fixture",
+            "GITHUB_CLIENT_SECRET": "fixture", "MCP_SIGNING_KEY": "a" * 64,
+            "MCP_CLIENT_REDIRECT_URIS": json.dumps(["https://chatgpt.com/connector/oauth/*"]),
+        }):
+            from fastmcp import settings
+
+            with patch.object(settings, "home", Path(root) / "oauth"):
+                app = build_app()
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                response = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                self.assertEqual(response.status_code, 401)
+                self.assertIn("/.well-known/oauth-protected-resource/mcp", response.headers["www-authenticate"])
+                response = await client.post("/mcp", headers={"Authorization": "Bearer invalid"})
+                self.assertEqual(response.status_code, 401)
+                protected = await client.get("/.well-known/oauth-protected-resource/mcp")
+                self.assertEqual(protected.json()["resource"], origin + "/mcp")
+                metadata = await client.get("/.well-known/oauth-authorization-server")
+                self.assertIn("S256", metadata.json()["code_challenge_methods_supported"])
+                registration = metadata.json()["registration_endpoint"]
+                rejected = await client.post(registration, json={"redirect_uris": ["https://example.org/cb"]})
+                self.assertGreaterEqual(rejected.status_code, 400)
+                allowed = await client.post(registration, json={
+                    "redirect_uris": ["https://chatgpt.com/connector/oauth/test"],
+                    "token_endpoint_auth_method": "none",
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                })
+                self.assertEqual(allowed.status_code, 201, allowed.text)
+                invalid_host = await client.get("/.well-known/oauth-authorization-server", headers={"Host": "other.test"})
+                self.assertEqual(invalid_host.status_code, 400)
+
+                # Complete the client-side PKCE flow with only GitHub's network calls mocked.
+                callback = "https://chatgpt.com/connector/oauth/test"
+                client_id = allowed.json()["client_id"]
+                proof = "local-test-code-verifier-" + "v" * 43
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(proof.encode()).digest())
+                authorization = await client.get(metadata.json()["authorization_endpoint"], params={
+                    "client_id": client_id, "redirect_uri": callback, "response_type": "code",
+                    "state": "client-state", "scope": "read:user", "resource": origin + "/mcp",
+                    "code_challenge": challenge.decode().rstrip("="), "code_challenge_method": "S256",
+                })
+                consent_url = authorization.headers["location"]
+                consent = await client.get(consent_url)
+                fields = dict(re.findall(r'name="(txn_id|csrf_token)" value="([^"]+)"', consent.text))
+                approved = await client.post(consent_url, data={**fields, "action": "approve"})
+                github_state = parse_qs(urlsplit(approved.headers["location"]).query)["state"][0]
+
+                @asynccontextmanager
+                async def mock_upstream(_):
+                    yield SimpleNamespace(fetch_token=AsyncMock(return_value={
+                        "access_token": "github-fixture", "token_type": "bearer", "scope": "read:user",
+                    }))
+
+                with patch.object(OAuthProxy, "_upstream_oauth_client", mock_upstream):
+                    github_callback = await client.get("/auth/callback", params={
+                        "code": "fixture", "state": github_state,
+                    })
+                self.assertEqual(github_callback.status_code, 302, github_callback.text)
+                callback_params = parse_qs(urlsplit(github_callback.headers["location"]).query)
+                self.assertEqual(callback_params["state"], ["client-state"])
+                token = await client.post(metadata.json()["token_endpoint"], data={
+                    "client_id": client_id, "redirect_uri": callback, "grant_type": "authorization_code",
+                    "code": callback_params["code"][0], "code_verifier": proof, "resource": origin + "/mcp",
+                })
+                self.assertEqual(token.status_code, 200, token.text)
+                access_token = token.json()["access_token"]
+                headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json, text/event-stream"}
+                call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                    "name": "write_note", "arguments": {"path": "verified.md", "text": "日本語"},
+                }}
+                async with app.app.router.lifespan_context(app.app):
+                    with patch.object(GitHubTokenVerifier, "verify_token", new_callable=AsyncMock) as upstream:
+                        upstream.return_value = AccessToken(
+                            token="github-fixture", client_id="123", scopes=["read:user"], claims={"sub": "999"},
+                        )
+                        denied = await client.post("/mcp", json=call, headers=headers)
+                        self.assertEqual(denied.status_code, 401)
+                        self.assertFalse((Path(root) / "verified.md").exists())
+                        upstream.return_value.claims["sub"] = "123"
+                        accepted = await client.post("/mcp", json=call, headers=headers)
+                        self.assertEqual(accepted.status_code, 200, accepted.text)
+                        self.assertEqual((Path(root) / "verified.md").read_text(encoding="utf-8"), "日本語")
