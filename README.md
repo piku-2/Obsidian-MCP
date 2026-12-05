@@ -1,0 +1,2 @@
+# Obsidian-MCP
+# Obsidian-MCP
