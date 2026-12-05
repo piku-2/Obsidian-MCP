@@ -1,5 +1,7 @@
 *
 !Dockerfile
+!Dockerfile.livesync
+!livesync.ini
 !requirements.txt
 !server.py
 !vault.py

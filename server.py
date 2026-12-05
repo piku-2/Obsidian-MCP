@@ -1,6 +1,8 @@
-"""Single-owner Obsidian MCP over Streamable HTTP."""
+"""Single-owner Obsidian MCP over stdio or Streamable HTTP."""
 
+import argparse
 import json
+import logging
 import os
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -15,6 +17,30 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from vault import Vault, VaultError
 
 
+class ConnectionLogMiddleware:
+    routes = {
+        "/", "/mcp", "/register", "/authorize", "/token", "/auth/callback",
+        "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration",
+        "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+    }
+
+    def __init__(self, app):
+        self.app = app
+        self.logger = logging.getLogger("uvicorn.error")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] not in self.routes:
+            await self.app(scope, receive, send)
+            return
+
+        async def log_response(message):
+            if message["type"] == "http.response.start":
+                self.logger.info("MCP HTTP %s %s %d", scope["method"], scope["path"], message["status"])
+            await send(message)
+
+        await self.app(scope, receive, log_response)
+
+
 class OwnerTokenVerifier(GitHubTokenVerifier):
     def __init__(self, owner_id):
         super().__init__(required_scopes=["read:user"], cache_ttl_seconds=30)
@@ -27,7 +53,7 @@ class OwnerTokenVerifier(GitHubTokenVerifier):
         return None
 
 
-def make_tools(vault, auth):
+def make_tools(vault, auth=None, *, vault_name=None):
     mcp = FastMCP(
         "Obsidian Memory",
         auth=auth,
@@ -56,7 +82,7 @@ def make_tools(vault, auth):
         """Read a note by its relative .md path. Returns Markdown, revision, and append-only status."""
         result = run(vault.read, id)
         result["url"] = "obsidian://open?" + urlencode(
-            {"vault": os.environ.get("OBSIDIAN_VAULT_NAME", "memory"), "file": id}
+            {"vault": vault_name or os.environ.get("OBSIDIAN_VAULT_NAME", "memory"), "file": id}
         )
         return result
 
@@ -89,6 +115,13 @@ def make_tools(vault, auth):
 
 
 def build_app():
+    github_credentials = {}
+    for name in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"):
+        value = os.environ.get(name, "").strip()
+        if not value:
+            raise ValueError(f"{name} is required for GitHub OAuth in HTTP mode.")
+        github_credentials[name] = value
+
     base_url = os.environ["PUBLIC_BASE_URL"].rstrip("/")
     url = urlsplit(base_url)
     if (url.scheme != "https" or not url.hostname or url.username or url.password
@@ -109,8 +142,8 @@ def build_app():
     auth = OAuthProxy(
         upstream_authorization_endpoint="https://github.com/login/oauth/authorize",
         upstream_token_endpoint="https://github.com/login/oauth/access_token",
-        upstream_client_id=os.environ["GITHUB_CLIENT_ID"],
-        upstream_client_secret=os.environ["GITHUB_CLIENT_SECRET"],
+        upstream_client_id=github_credentials["GITHUB_CLIENT_ID"],
+        upstream_client_secret=github_credentials["GITHUB_CLIENT_SECRET"],
         base_url=base_url,
         token_verifier=OwnerTokenVerifier(owner),
         allowed_client_redirect_uris=redirects,
@@ -125,6 +158,25 @@ def build_app():
     return TrustedHostMiddleware(app, allowed_hosts=[url.hostname])
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(description="Run the Obsidian MCP server.")
+    parser.add_argument("--stdio", metavar="VAULT", type=Path,
+                        help="Serve an existing Vault over stdin/stdout for a local MCP client.")
+    parser.add_argument("--host", default="0.0.0.0", help="Listen address for HTTP mode.")
+    parser.add_argument("--port", type=int, default=8000, help="Listen port for HTTP mode.")
+    args = parser.parse_args()
     os.umask(0o077)
-    uvicorn.run(build_app(), host="0.0.0.0", port=8000, proxy_headers=False, access_log=False)
+    if args.stdio is not None:
+        try:
+            vault = Vault(args.stdio.expanduser())
+        except (VaultError, OSError) as error:
+            parser.error(str(error))
+        vault_name = os.environ.get("OBSIDIAN_VAULT_NAME") or vault.root.name
+        make_tools(vault, vault_name=vault_name).run(transport="stdio")
+        return
+    uvicorn.run(ConnectionLogMiddleware(build_app()), host=args.host, port=args.port,
+                proxy_headers=False, access_log=False)
+
+
+if __name__ == "__main__":
+    main()

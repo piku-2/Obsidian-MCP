@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastmcp import Client
+from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken, OAuthProxy
 from fastmcp.server.auth.providers.github import GitHubTokenVerifier
@@ -121,6 +123,34 @@ class VaultTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def test_http_requires_github_oauth_credentials(self):
+        for key in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"):
+            with self.subTest(key=key), patch.dict(os.environ, {
+                "GITHUB_CLIENT_ID": "fixture",
+                "GITHUB_CLIENT_SECRET": "fixture",
+                key: "  ",
+            }, clear=True), self.assertRaisesRegex(ValueError, key):
+                build_app()
+
+    async def test_local_stdio_entry_point(self):
+        with tempfile.TemporaryDirectory() as root:
+            vault_path = Path(root) / "個人 メモ"
+            vault_path.mkdir()
+            (vault_path / "テスト.md").write_text("日本語", encoding="utf-8")
+            script = Path(__file__).resolve().parents[1] / "server.py"
+            transport = StdioTransport(
+                command=sys.executable,
+                args=[str(script), "--stdio", str(vault_path)],
+                env={"OBSIDIAN_VAULT_NAME": ""},
+            )
+            async with Client(transport) as client:
+                found = await client.call_tool("search", {"query": "日本語"})
+                self.assertEqual(found.data["results"][0]["id"], "テスト.md")
+                read = await client.call_tool("fetch", {"id": "テスト.md"})
+                self.assertEqual(parse_qs(urlsplit(read.data["url"]).query)["vault"], [vault_path.name])
+                await client.call_tool("write_note", {"path": "new.md", "text": "追記用"})
+            self.assertEqual((vault_path / "new.md").read_text(encoding="utf-8"), "追記用")
+
     async def test_tools_over_mcp(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"OBSIDIAN_VAULT_NAME": "memory"}):
             async with Client(make_tools(Vault(root), None)) as client:

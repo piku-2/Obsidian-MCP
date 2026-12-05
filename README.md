@@ -1,6 +1,56 @@
 # Obsidian MCP
 
-自宅の Arch Linux で動く個人専用の Markdown 保管庫です。FastMCP の Streamable HTTP を Caddy の HTTPS 経由で公開し、設定した GitHub ユーザー ID の本人だけが利用できます。コードは ~/obsidian-mcp、ノートは /opt/memory、OAuth の状態は /opt/obsidian-mcp-state、バックアップは既定で /opt/memory-backups に置きます。
+Obsidian の Vault を MCP クライアントから検索・読み書きできます。
+
+## Windows・iPhone・iPad と同じ Vault を使う構成
+
+3 端末の Obsidian に [Self-hosted LiveSync](https://community.obsidian.md/plugins/obsidian-livesync) を入れ、自宅の CouchDB に接続します。サーバー側は `compose.livesync.yaml` で CouchDB と [LiveSync CLI](https://github.com/vrtmrz/obsidian-livesync/blob/main/src/apps/cli/README.md) を動かし、`/opt/memory` を双方向同期します。MCP の読み書き先も `/opt/memory` です。Obsidian Sync の契約は不要です。
+
+CouchDB は `127.0.0.1:15984` で待ち受けます。端末からの HTTPS 接続には `sudo tailscale serve --bg --https=8458 http://127.0.0.1:15984` を使います。Tailscale Serve が表示する HTTPS URL を使い、各端末では既存の同期への参加を選んで、サーバーのノートを取得します。データベース名は `memory` です。サーバー側の接続設定と初回同期前のバックアップは `.livesync-state/` にあります。 [LiveSync のセットアップ手順](https://github.com/vrtmrz/obsidian-livesync/blob/main/docs/quick_setup.md)
+
+ChatGPT Chat で書き込む場合は、最初に Web 版の Business または Enterprise/Edu ワークスペースでカスタム MCP を利用できることを確認してください。Codex はローカル・リモート両方に対応します。Claude のクラウド版は認証付きの公開 HTTPS URL、Gemini CLI はローカルまたはリモートを使えます。Gemini Web・モバイルのカスタム MCP は Google の提供条件に従います。 [ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) · [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) · [Gemini Apps](https://support.google.com/gemini/answer/17209137?hl=en)
+
+## 手元の Vault を使う
+
+Vault と同じマシンで動く MCP クライアントに、次のコマンドを `stdio` サーバーとして登録します。必要なのは uv と、既存の Vault フォルダーのパスです。クライアントが必要なときに起動します。
+
+~~~sh
+uv run --no-project --with-requirements /opt/obsidian-mcp/requirements.txt python /opt/obsidian-mcp/server.py --stdio /opt/memory
+~~~
+
+クライアントの設定に `command` と `args` がある場合は、次のように指定します。パスは実際の配置に合わせてください。
+
+~~~json
+{
+  "command": "uv",
+  "args": [
+    "run", "--no-project",
+    "--with-requirements", "/opt/obsidian-mcp/requirements.txt",
+    "python", "/opt/obsidian-mcp/server.py",
+    "--stdio", "/opt/memory"
+  ]
+}
+~~~
+
+接続したら、既存ノートの題名で `search` を試してください。`fetch` が返す Obsidian リンクには Vault のフォルダー名を使います。Obsidian に登録した名前が異なる場合は、クライアントの環境変数 `OBSIDIAN_VAULT_NAME` で指定できます。
+
+## リモートから接続する
+
+リモート接続は Streamable HTTP を使い、GitHub OAuth で設定済みの本人アカウントだけに許可します。HTTP モードは GitHub OAuth App の認証情報が空なら起動を停止します。以下は自宅の Arch Linux で、ノートを `/opt/memory` に置く構成です。
+
+### 既存の HTTPS プロキシがある場合
+
+下記の GitHub OAuth と `.env` の設定を済ませ、リポジトリ直下から uv で起動します。HTTPS プロキシの転送先は `http://127.0.0.1:8000` です。`PUBLIC_BASE_URL` にはクライアントが使う HTTPS オリジンを設定し、GitHub OAuth のコールバックと MCP のメタデータも同じホストを使います。
+
+~~~sh
+VAULT_PATH=/opt/memory FASTMCP_HOME="$PWD/oauth-state" \
+  uv run --no-project --with-requirements requirements.txt --env-file .env \
+  python server.py --host 127.0.0.1
+~~~
+
+Tailscale 内の同期用アドレスは端末の LiveSync に使います。ChatGPT や Claude のクラウドからは、外部から届く MCP 用 HTTPS エンドポイントか、クライアントが対応する専用トンネルを使います。
+
+このサーバーでは同じ uv 起動を `systemd/obsidian-mcp.service` に登録できます。`systemctl --user enable --now /opt/obsidian-mcp/systemd/obsidian-mcp.service` で起動し、`systemctl --user status obsidian-mcp.service` で状態を確認します。ログアウト後も動かす場合は `sudo loginctl enable-linger "$(id -un)"` を実行します。
 
 ## 1. Arch Linux で準備する
 
@@ -52,7 +102,8 @@ docker compose logs --tail=100 mcp https
 
 ~~~sh
 BASE=https://memory.example.net
-curl -si "$BASE/mcp"
+curl -si -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$BASE/mcp"
 curl -fsS "$BASE/.well-known/oauth-protected-resource/mcp"
 curl -fsS "$BASE/.well-known/oauth-authorization-server"
 ~~~
