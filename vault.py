@@ -150,11 +150,26 @@ class Vault:
         if append_only(content):
             raise VaultError("This note is append-only.")
 
-    def read(self, path):
+    def read(self, path, metadata_only=False, offset=None, max_chars=None):
+        if offset is not None and offset < 0:
+            raise VaultError("Offset must be nonnegative.")
+        if max_chars is not None and not 1 <= max_chars <= 4000:
+            raise VaultError("Provide max_chars from 1 to 4000.")
+        if metadata_only and (offset is not None or max_chars is not None):
+            raise VaultError("Metadata-only reads do not accept a text range.")
         with self.lock():
             data, content = self.load(self.path(path))
-            return {"id": path, "title": Path(path).name, "text": content,
-                    "revision": revision(data), "append_only": append_only(content)}
+            result = {"id": path, "title": Path(path).name,
+                      "revision": revision(data), "append_only": append_only(content)}
+            if metadata_only:
+                return result
+            if offset is None and max_chars is None:
+                result["text"] = content
+                return result
+            start = offset or 0
+            end = start + (max_chars or 4000)
+            result.update(text=content[start:end], next_offset=end if end < len(content) else None)
+            return result
 
     def write(self, path, text, expected_revision=None):
         with self.lock():
@@ -193,7 +208,7 @@ class Vault:
             atomic_write(target, updated)
             return {"path": path, "revision": revision(updated)}
 
-    def search(self, query, limit=20):
+    def search(self, query, limit=20, include_snippets=False):
         query = query.strip().casefold()
         if not query or len(query) > 256 or not 1 <= limit <= 50:
             raise VaultError("Provide 1–256 characters and a limit from 1 to 50.")
@@ -214,8 +229,22 @@ class Vault:
                         _, content = self.load(self.path(path))
                     except (VaultError, OSError):
                         continue
-                    if query in path.casefold() or query in content.casefold():
-                        results.append({"id": path, "title": name})
+                    folded = content.casefold()
+                    match = folded.find(query)
+                    if query in path.casefold() or match >= 0:
+                        result = {"id": path, "title": name}
+                        if include_snippets and match >= 0:
+                            if len(folded) != len(content):
+                                # Case folding can expand characters, such as ß to ss.
+                                folded_offset = 0
+                                for index, char in enumerate(content):
+                                    folded_offset += len(char.casefold())
+                                    if folded_offset > match:
+                                        match = index
+                                        break
+                            start = max(0, match - 40)
+                            result["snippet"] = content[start:start + 160]
+                        results.append(result)
                         if len(results) == limit:
                             return {"results": results}
         return {"results": results}

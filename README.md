@@ -152,8 +152,8 @@ curl -fsS "$BASE/.well-known/oauth-authorization-server"
 
 | ツール | 操作 |
 | --- | --- |
-| search | ファイル名と本文を部分一致で検索。大小文字を区別しません |
-| fetch | 相対パスで本文、revision、保護状態を取得 |
+| search | ファイル名と本文を大文字小文字を区別せず部分一致で検索。 `include_snippets: true` で本文の一致箇所を最大160文字返します |
+| fetch | 相対パスで本文、revision、保護状態を取得。 `metadata_only: true` で本文を省略できます。 `offset`（先頭は0）と `max_chars`（最大4000文字）で範囲を指定し、続きは `next_offset` から取得できます |
 | write_note | 相対パスで新規作成。既存ノートの上書きには revision が必要 |
 | append_note | revision を指定して段落を追記。保護ノートにも使用可能 |
 | move_note | revision を指定して移動・改名。移動先の既存ファイルは拒否 |

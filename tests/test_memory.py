@@ -163,6 +163,19 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found.data["results"][0]["id"], "test.md")
                 read = await client.call_tool("fetch", {"id": "test.md"})
                 self.assertEqual(read.data["text"], "日本語")
+                metadata = await client.call_tool("fetch", {"id": "test.md", "metadata_only": True})
+                self.assertNotIn("text", metadata.data)
+                self.assertEqual(metadata.data["revision"], read.data["revision"])
+                page = await client.call_tool("fetch", {"id": "test.md", "max_chars": 2})
+                self.assertEqual((page.data["text"], page.data["next_offset"]), ("日本", 2))
+                tail = await client.call_tool("fetch", {"id": "test.md", "offset": 2})
+                self.assertEqual((tail.data["text"], tail.data["next_offset"]), ("語", None))
+                excerpt = await client.call_tool("search", {"query": "日本", "include_snippets": True})
+                self.assertNotIn("snippet", found.data["results"][0])
+                self.assertEqual(excerpt.data["results"][0]["snippet"], "日本語")
+                await client.call_tool("append_note", {
+                    "path": "test.md", "text": "追記", "expected_revision": metadata.data["revision"],
+                })
                 with self.assertRaises(ToolError):
                     await client.call_tool("trash_note", {"path": "test.md", "expected_revision": "stale"})
 
