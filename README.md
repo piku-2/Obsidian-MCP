@@ -2,6 +2,9 @@
 
 Obsidian の Vault を MCP クライアントから検索・読み書きできます。
 
+- Vault と同じ Windows・macOS・Linux の PC から使う場合は、[手元の Vault を使う](#手元の-vault-を使う) に進みます。
+- ChatGPT・Claude・Gemini の Web アプリなど、別のマシンから使う場合は、[リモートから接続する](#リモートから接続する) に進みます。
+
 ## Windows・iPhone・iPad と同じ Vault を使う構成
 
 3 端末の Obsidian に [Self-hosted LiveSync](https://community.obsidian.md/plugins/obsidian-livesync) を入れ、自宅の CouchDB に接続します。サーバー側は `compose.livesync.yaml` で CouchDB と [LiveSync CLI](https://github.com/vrtmrz/obsidian-livesync/blob/main/src/apps/cli/README.md) を動かし、`/opt/memory` を双方向同期します。MCP の読み書き先も `/opt/memory` です。Obsidian Sync の契約は不要です。
@@ -12,25 +15,70 @@ ChatGPT、Claude、Gemini の Web アプリからは公開 HTTPS 経由で接続
 
 ## 手元の Vault を使う
 
-Vault と同じマシンで動く MCP クライアントに、次のコマンドを `stdio` サーバーとして登録します。必要なのは uv と、既存の Vault フォルダーのパスです。クライアントが必要なときに起動します。
+Vault と同じ PC に Git と uv を用意し、Obsidian で使っている Vault フォルダーの絶対パスを控えます。初回起動時に uv が Python 3.14 と `requirements.txt` の依存関係を用意します。このローカル接続には Docker や GitHub OAuth の設定は不要です。
 
-~~~sh
-uv run --no-project --with-requirements /opt/obsidian-mcp/requirements.txt python /opt/obsidian-mcp/server.py --stdio /opt/memory
+### Windows（PowerShell）
+
+Git と uv が未導入の場合は `winget` でインストールし、PowerShell を開き直します。
+
+~~~powershell
+winget install --id Git.Git -e
+winget install --id astral-sh.uv -e
 ~~~
 
-クライアントの設定に `command` と `args` がある場合は、次のように指定します。パスは実際の配置に合わせてください。
+~~~powershell
+git --version
+uv --version
+git clone https://github.com/piku-2/Obsidian-MCP.git "$HOME\Obsidian-MCP"
+Set-Location "$HOME\Obsidian-MCP"
+uv run --no-project --python 3.14 --with-requirements requirements.txt python server.py --help
+~~~
+
+### macOS・Linux（ターミナル）
+
+macOS で Git が未導入の場合は `xcode-select --install` を実行します。Linux ではディストリビューションのパッケージマネージャーで Git を入れます（Ubuntu・Debian は `sudo apt install git`、Fedora は `sudo dnf install git`、Arch Linux は `sudo pacman -S --needed git`）。uv は公式インストーラーを使うか、Homebrew を使っている場合は `brew install uv` で入れます。インストール後はターミナルを開き直します。 [uv のインストール手順](https://docs.astral.sh/uv/getting-started/installation/)
+
+~~~sh
+git --version
+uv --version
+git clone https://github.com/piku-2/Obsidian-MCP.git "$HOME/Obsidian-MCP"
+cd "$HOME/Obsidian-MCP"
+uv run --no-project --python 3.14 --with-requirements requirements.txt python server.py --help
+~~~
+
+### MCP クライアントに登録する
+
+`--help` で `--stdio VAULT` が表示されたら、クライアントに `stdio` サーバーとして登録します。クライアントが必要なときに起動します。`requirements.txt`、`server.py`、Vault には実際の絶対パスを指定します。
+
+**Windows** の `command` と `args` の設定例です。JSON では `\` を `\\` と記述します。
 
 ~~~json
 {
   "command": "uv",
   "args": [
-    "run", "--no-project",
-    "--with-requirements", "/opt/obsidian-mcp/requirements.txt",
-    "python", "/opt/obsidian-mcp/server.py",
-    "--stdio", "/opt/memory"
+    "run", "--no-project", "--python", "3.14",
+    "--with-requirements", "C:\\Users\\alice\\Obsidian-MCP\\requirements.txt",
+    "python", "C:\\Users\\alice\\Obsidian-MCP\\server.py",
+    "--stdio", "C:\\Users\\alice\\Documents\\My Vault"
   ]
 }
 ~~~
+
+**macOS・Linux** の設定例です。macOS ではホームフォルダーが通常 `/Users/ユーザー名` になります。
+
+~~~json
+{
+  "command": "uv",
+  "args": [
+    "run", "--no-project", "--python", "3.14",
+    "--with-requirements", "/home/alice/Obsidian-MCP/requirements.txt",
+    "python", "/home/alice/Obsidian-MCP/server.py",
+    "--stdio", "/home/alice/Documents/My Vault"
+  ]
+}
+~~~
+
+クライアントが `uv` を見つけられない場合は、Windows なら `(Get-Command uv).Source`、macOS・Linux なら `command -v uv` で確認した実行ファイルの絶対パスを `command` に指定します。
 
 接続したら、既存ノートの題名で `search` を試してください。`fetch` が返す Obsidian リンクには Vault のフォルダー名を使います。Obsidian に登録した名前が異なる場合は、クライアントの環境変数 `OBSIDIAN_VAULT_NAME` で指定できます。
 
@@ -40,17 +88,17 @@ uv run --no-project --with-requirements /opt/obsidian-mcp/requirements.txt pytho
 
 ~~~sh
 # Antigravity CLI
-agy mcp add --type stdio obsidian -- /usr/bin/uv run --no-project \
+agy mcp add --type stdio obsidian -- /usr/bin/uv run --no-project --python 3.14 \
   --with-requirements /opt/obsidian-mcp/requirements.txt \
   python /opt/obsidian-mcp/server.py --stdio /opt/memory
 
 # Gemini CLI
-gemini mcp add --scope user --transport stdio obsidian /usr/bin/uv run -- --no-project \
+gemini mcp add --scope user --transport stdio obsidian /usr/bin/uv run -- --no-project --python 3.14 \
   --with-requirements /opt/obsidian-mcp/requirements.txt \
   python /opt/obsidian-mcp/server.py --stdio /opt/memory
 
 # Claude Code
-claude mcp add --scope user --transport stdio obsidian -- /usr/bin/uv run --no-project \
+claude mcp add --scope user --transport stdio obsidian -- /usr/bin/uv run --no-project --python 3.14 \
   --with-requirements /opt/obsidian-mcp/requirements.txt \
   python /opt/obsidian-mcp/server.py --stdio /opt/memory
 ~~~
