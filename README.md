@@ -4,6 +4,7 @@ Obsidian の Vault を MCP クライアントから検索・読み書きでき�
 
 - Vault と同じ Windows・macOS・Linux の PC から使う場合は、[手元の Vault を使う](#手元の-vault-を使う) に進みます。
 - ChatGPT・Claude・Gemini の Web アプリなど、別のマシンから使う場合は、[リモートから接続する](#リモートから接続する) に進みます。
+- VS Code の GitHub Copilot Chat では、[ローカル接続](#github-copilot-chat-vs-code)と[リモート接続](#github-copilot-chat-vs-code-のリモート接続)を選べます。
 
 ## Windows・iPhone・iPad と同じ Vault を使う構成
 
@@ -82,6 +83,30 @@ uv run --no-project --python 3.14 --with-requirements requirements.txt python se
 
 接続したら、既存ノートの題名で `search` を試してください。`fetch` が返す Obsidian リンクには Vault のフォルダー名を使います。Obsidian に登録した名前が異なる場合は、クライアントの環境変数 `OBSIDIAN_VAULT_NAME` で指定できます。
 
+### GitHub Copilot Chat (VS Code)
+
+Copilot を使う PC に、上の手順で uv と Obsidian MCP を用意します。個人用の `~/.copilot/mcp-config.json`（`COPILOT_HOME` を設定している場合は `$COPILOT_HOME/mcp-config.json`）に次の設定を追加します。既に `mcpServers` がある場合は、その中に `obsidian` を追加します。 [VS Code の MCP 設定](https://code.visualstudio.com/docs/agents/reference/mcp-configuration#portable-configuration)
+
+~~~json
+{
+  "mcpServers": {
+    "obsidian": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run", "--no-project", "--python", "3.14",
+        "--with-requirements", "/home/alice/Obsidian-MCP/requirements.txt",
+        "python", "/home/alice/Obsidian-MCP/server.py",
+        "--stdio", "/home/alice/Documents/My Vault"
+      ],
+      "tools": ["*"]
+    }
+  }
+}
+~~~
+
+`args` のパスは実際の絶対パスに差し替えます。Windows では上の Windows 用 `command` と `args` を使います。VS Code の Copilot Chat で `Chat: Open Customizations` → **MCP Servers** を開き、`obsidian` を有効にします。エージェントセッションで「Obsidian の `search` で『既存ノートの題名』を検索して」と入力して確認します。
+
 ### Antigravity CLI・Gemini CLI・Claude Code
 
 利用するクライアントのコマンドを実行し、起動後に `/mcp`（Gemini CLI では `/mcp list`）で `obsidian` を確認します。別の端末では `uv`、リポジトリ、同期済み Vault のパスをその端末の絶対パスに置き換えてください。
@@ -155,7 +180,7 @@ openssl rand -hex 32
 1. GitHub の設定から [OAuth App](https://github.com/settings/developers) を新規作成します。Homepage URL は https://memory.example.net、Authorization callback URL は https://memory.example.net/auth/callback とし、実際のドメインに置き換えます。発行された Client ID と Client Secret を控えます。
 2. curl -fsS https://api.github.com/users/自分のユーザー名 で表示される JSON の数値 id を確認します。
 3. .env の MCP_UID / MCP_GID、MCP_DOMAIN / PUBLIC_BASE_URL、GITHUB_OWNER_ID、GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET、MCP_SIGNING_KEY を設定します。MCP_SIGNING_KEY は前節の openssl の出力を入れます。秘密情報の保存先は .env です。ノート、バックアップ、OAuth 状態はリポジトリの外に置きます。
-4. `MCP_CLIENT_REDIRECT_URIS` には MCP クライアントの OAuth コールバックを JSON 配列で指定します。`.env.example` には VS Code（GitHub Copilot）、ChatGPT、Claude、Gemini Apps のコールバックを記載しています。Gemini Apps は自動登録時に本番・sandbox・test のコールバック計 6 件をまとめて送信するため、既存の `.env` では 6 件すべてを追加してください。個別のコールバック URL に絞る場合は、クライアントが登録時に送る URL をすべて指定します。GitHub 側に登録するコールバックは手順 1 の `/auth/callback` です。 [OpenAI の OAuth 仕様](https://developers.openai.com/plugins/build/auth) · [Claude の接続手順](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Gemini Apps の OAuth 仕様](https://developers.google.com/connected-apps/mcp/oauth)
+4. `MCP_CLIENT_REDIRECT_URIS` には MCP クライアントの OAuth コールバックを JSON 配列で指定します。`.env.example` には ChatGPT、Claude、Gemini Apps、VS Code の GitHub Copilot Chat 用のコールバックを記載しています。Gemini Apps は自動登録時に本番・sandbox・test のコールバック計 6 件をまとめて送信するため、既存の `.env` では 6 件すべてを追加してください。個別のコールバック URL に絞る場合は、クライアントが登録時に送る URL をすべて指定します。GitHub 側に登録するコールバックは手順 1 の `/auth/callback` です。 [OpenAI の OAuth 仕様](https://developers.openai.com/plugins/build/auth) · [Claude の接続手順](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Gemini Apps の OAuth 仕様](https://developers.google.com/connected-apps/mcp/oauth)
 
 ~~~sh
 docker compose config --quiet
@@ -167,34 +192,7 @@ docker compose logs --tail=100 mcp https
 
 設定を変えた後は、Docker 構成なら `docker compose up -d --force-recreate mcp`、systemd 構成なら `systemctl --user restart obsidian-mcp.service` を実行します。OAuth 設定ファイルを共有する場合は `.env.example` を使います。`docker compose config` の通常出力には秘密値が含まれ得るため、確認時は `--quiet` を使ってください。
 
-### VS Code / GitHub Copilot から接続する
-
-VS Code の `.vscode/mcp.json`（ワークスペース）またはユーザー設定の MCP 構成で、既存の公開 HTTPS エンドポイントを登録します。例：
-
-~~~json
-{
-  "servers": {
-    "obsidian": {
-      "type": "http",
-      "url": "https://memory.example.net/mcp"
-    }
-  }
-}
-~~~
-
-`memory.example.net` は実際の `MCP_DOMAIN` に置き換えてください。Copilot Chat の Agent モードから MCP サーバーを起動して認証します。OAuth の Dynamic Client Registration（DCR）を利用するため、**GitHub OAuth App の Client ID を VS Code の「Add Client Registration Details」に入力しない**でください。
-
-VS Code が要求するリダイレクト URI（例：`http://127.0.0.1:33418` と `https://vscode.dev/redirect`）を、サーバー上の **既存の** `.env` の `MCP_CLIENT_REDIRECT_URIS` に両方追加してください。すでに登録済みの ChatGPT・Claude・Gemini 用 URL は残します。ローカルコールバックのポート番号は実際に表示された値を使い、変わった場合は追記・更新してください。`.env.example` の変更だけでは稼働中のサーバーには反映されません。
-
-~~~sh
-docker compose config --quiet
-docker compose up -d --force-recreate mcp
-docker compose logs --tail=100 mcp
-~~~
-
-再接続後もクライアントID入力が表示される場合は、VS Code の MCP 認証状態とサーバーの `POST /register` のログを確認します。
-
-## 3. ChatGPT・Claude・Gemini からリモート接続する
+## 3. MCP クライアントからリモート接続する
 
 モバイル回線など自宅の外から、証明書と認証を確認します。
 
@@ -212,6 +210,27 @@ curl -fsS "$BASE/.well-known/oauth-authorization-server"
 - **Claude Web / Desktop / モバイル** — Claude Web の Customize → Connectors → Add からカスタムコネクタを追加し、公開 `/mcp` URL を登録します。認証方式は OAuth、クライアントは Automatic registration (DCR) を選びます。Connect を押して本人の GitHub アカウントで認可します。同じ Claude アカウントの Desktop や iOS / Android でも会話からコネクタを選べます。 [Claude の接続手順](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Claude での利用方法](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)
 - **Gemini Web / モバイル** — Gemini Web の Settings → Connected Apps → Custom apps で公開 `/mcp` URL を追加し、Next から本人の GitHub アカウントで認可します。OAuth クライアントは自動登録されます。追加後は Web またはモバイルの会話で `@` から選択できます。Google の現行要件は米国内の 18 歳以上、個人 Google アカウント、履歴オン、英語です。 [Gemini Apps の接続手順と利用条件](https://support.google.com/gemini/answer/17209137?hl=en)
 - **その他の MCP クライアント** — Streamable HTTP と OAuth 2.1（PKCE・DCR）対応のクライアントを使い、公開 URL の /mcp を指定します。そのクライアントのコールバック URL を許可リストに追加してください。Obsidian アプリで直接使う場合の端末間同期は別途設定します。
+
+### GitHub Copilot Chat (VS Code) のリモート接続
+
+1. 既存のサーバーでは `.env` の `MCP_CLIENT_REDIRECT_URIS` の配列に `"http://127.0.0.1:*"`、`"https://vscode.dev/redirect"`、`"https://insiders.vscode.dev/redirect"` を追加し、MCP サーバーを再起動します。`127.0.0.1` は Copilot が動作する端末上のコールバック用で、ポートは接続時に変わることがあります。 [VS Code の OAuth 登録実装](https://github.com/microsoft/vscode/blob/main/src/vs/base/common/oauth.ts)
+2. Copilot の個人用 `mcp-config.json` の `mcpServers` に次の `obsidian-remote` を追加し、`url` を実際の HTTPS エンドポイントに置き換えます。 [VS Code の HTTP サーバー設定](https://code.visualstudio.com/docs/agents/reference/mcp-configuration#portable-configuration)
+
+~~~json
+{
+  "mcpServers": {
+    "obsidian-remote": {
+      "type": "http",
+      "url": "https://memory.example.net/mcp",
+      "tools": ["*"]
+    }
+  }
+}
+~~~
+
+3. `Chat: Open Customizations` → **MCP Servers** で `obsidian-remote` を有効にし、メニューの **Authenticate** から認証します。ブラウザーでサーバーの同意画面を確認し、`.env` の `GITHUB_OWNER_ID` に対応する GitHub アカウントで認可します。Copilot は OAuth クライアントを自動登録します。接続後はエージェントセッションで `search` を試します。 [VS Code の MCP サーバー管理](https://code.visualstudio.com/docs/agents/run/manage-mcp-servers)
+
+OAuth のクライアント資格情報は Copilot 側では空欄にします。再接続時にクライアント ID の入力を求められる場合は、サーバーの `.env` の反映状況と `POST /register` のログを確認してください。
 
 ### 最初の接続確認
 
