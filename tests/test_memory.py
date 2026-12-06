@@ -195,6 +195,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             "GITHUB_OWNER_ID": "123", "GITHUB_CLIENT_ID": "fixture",
             "GITHUB_CLIENT_SECRET": "fixture", "MCP_SIGNING_KEY": "a" * 64,
             "MCP_CLIENT_REDIRECT_URIS": json.dumps([
+                "http://127.0.0.1:33418",
+                "https://vscode.dev/redirect",
                 "https://chatgpt.com/connector_platform_oauth_redirect",
                 "https://chatgpt.com/connector/oauth/*",
                 "https://claude.ai/api/mcp/auth_callback",
@@ -229,6 +231,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 for redirect_uri in (
                     "https://claude.ai/api/mcp/auth_callback",
                     "https://chatgpt.com/connector_platform_oauth_redirect",
+                    "http://127.0.0.1:33418",
+                    "https://vscode.dev/redirect",
                 ):
                     with self.subTest(redirect_uri=redirect_uri):
                         response = await client.post(registration, json={
