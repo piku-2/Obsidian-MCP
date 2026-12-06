@@ -195,8 +195,6 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             "GITHUB_OWNER_ID": "123", "GITHUB_CLIENT_ID": "fixture",
             "GITHUB_CLIENT_SECRET": "fixture", "MCP_SIGNING_KEY": "a" * 64,
             "MCP_CLIENT_REDIRECT_URIS": json.dumps([
-                "http://127.0.0.1:33418",
-                "https://vscode.dev/redirect",
                 "https://chatgpt.com/connector_platform_oauth_redirect",
                 "https://chatgpt.com/connector/oauth/*",
                 "https://claude.ai/api/mcp/auth_callback",
@@ -206,6 +204,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
                 "https://oauth-redirect-test.googleusercontent.com/r/*",
                 "https://oauth-redirect-test.googleusercontent.com/a/*",
+                "http://127.0.0.1:*",
+                "https://vscode.dev/redirect",
+                "https://insiders.vscode.dev/redirect",
             ]),
         }):
             from fastmcp import settings
@@ -231,8 +232,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 for redirect_uri in (
                     "https://claude.ai/api/mcp/auth_callback",
                     "https://chatgpt.com/connector_platform_oauth_redirect",
-                    "http://127.0.0.1:33418",
-                    "https://vscode.dev/redirect",
+                    "https://chatgpt.com/connector/oauth/test",
                 ):
                     with self.subTest(redirect_uri=redirect_uri):
                         response = await client.post(registration, json={
@@ -261,6 +261,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     "https://example.org/cb",
                     "https://claude.ai/api/mcp/other_callback",
                     "https://oauth-redirect.googleusercontent.com/other/test",
+                    "https://vscode.dev/other_callback",
+                    "http://127.0.0.1.example.org:33418/",
                 ):
                     with self.subTest(redirect_uri=redirect_uri):
                         response = await client.post(registration, json={
@@ -270,11 +272,21 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 invalid_host = await client.get("/.well-known/oauth-authorization-server", headers={"Host": "other.test"})
                 self.assertEqual(invalid_host.status_code, 400)
 
-                # Complete the client-side PKCE flow with only GitHub's network calls mocked.
-                callback = "https://chatgpt.com/connector/oauth/test"
-                allowed = await client.post(registration, json={**registration_options, "redirect_uris": [callback]})
+                # VS Code registers these URLs together and can choose a different loopback port at runtime.
+                vscode_redirects = [
+                    "https://insiders.vscode.dev/redirect",
+                    "https://vscode.dev/redirect",
+                    "http://127.0.0.1/",
+                    "http://127.0.0.1:33418/",
+                ]
+                allowed = await client.post(registration, json={
+                    **registration_options, "application_type": "native", "redirect_uris": vscode_redirects,
+                })
                 self.assertEqual(allowed.status_code, 201, allowed.text)
+                self.assertEqual(allowed.json()["redirect_uris"], vscode_redirects)
                 client_id = allowed.json()["client_id"]
+                # Complete the client-side PKCE flow with only GitHub's network calls mocked.
+                callback = "http://127.0.0.1:51234/"
                 proof = "local-test-code-verifier-" + "v" * 43
                 challenge = base64.urlsafe_b64encode(hashlib.sha256(proof.encode()).digest())
                 authorization = await client.get(metadata.json()["authorization_endpoint"], params={
@@ -299,6 +311,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         "code": "fixture", "state": github_state,
                     })
                 self.assertEqual(github_callback.status_code, 302, github_callback.text)
+                self.assertEqual(github_callback.headers["location"].split("?", 1)[0], callback)
                 callback_params = parse_qs(urlsplit(github_callback.headers["location"]).query)
                 self.assertEqual(callback_params["state"], ["client-state"])
                 token = await client.post(metadata.json()["token_endpoint"], data={
