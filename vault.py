@@ -214,40 +214,49 @@ class Vault:
             raise VaultError("Provide 1–256 characters and a limit from 1 to 50.")
         results = []
         with self.lock():
-            for folder, dirs, names in os.walk(self.root, followlinks=False):
-                dirs[:] = sorted(
-                    name for name in dirs
-                    if name.casefold() not in RESERVED
-                    and not name.casefold().startswith(".memory-mcp-")
-                    and not (Path(folder) / name).is_symlink()
-                    and not (Path(folder) / name).is_junction()
-                )
-                for name in sorted(names):
-                    node = Path(folder) / name
-                    path = node.relative_to(self.root).as_posix()
-                    try:
-                        _, content = self.load(self.path(path))
-                    except (VaultError, OSError):
-                        continue
-                    folded = content.casefold()
-                    match = folded.find(query)
-                    if query in path.casefold() or match >= 0:
-                        result = {"id": path, "title": name}
-                        if include_snippets and match >= 0:
-                            if len(folded) != len(content):
-                                # Case folding can expand characters, such as ß to ss.
-                                folded_offset = 0
-                                for index, char in enumerate(content):
-                                    folded_offset += len(char.casefold())
-                                    if folded_offset > match:
-                                        match = index
-                                        break
-                            start = max(0, match - 40)
-                            result["snippet"] = content[start:start + 160]
-                        results.append(result)
-                        if len(results) == limit:
-                            return {"results": results}
+            for path, _, content in self.markdown():
+                folded = content.casefold()
+                match = folded.find(query)
+                if query in path.casefold() or match >= 0:
+                    result = {"id": path, "title": Path(path).name}
+                    if include_snippets and match >= 0:
+                        if len(folded) != len(content):
+                            # Case folding can expand characters, such as ß to ss.
+                            folded_offset = 0
+                            for index, char in enumerate(content):
+                                folded_offset += len(char.casefold())
+                                if folded_offset > match:
+                                    match = index
+                                    break
+                        start = max(0, match - 40)
+                        result["snippet"] = content[start:start + 160]
+                    results.append(result)
+                    if len(results) == limit:
+                        return {"results": results}
         return {"results": results}
+
+    def markdown(self, on_error=None):
+        """Yield validated Markdown in search order. The caller owns locking."""
+        for folder, dirs, names in os.walk(self.root, followlinks=False, onerror=on_error):
+            dirs[:] = sorted(
+                name for name in dirs
+                if name.casefold() not in RESERVED
+                and not name.casefold().startswith(".memory-mcp-")
+                and not (Path(folder) / name).is_symlink()
+                and not (Path(folder) / name).is_junction()
+            )
+            for name in sorted(names):
+                if not name.lower().endswith(".md"):
+                    continue
+                node = Path(folder) / name
+                path = node.relative_to(self.root).as_posix()
+                try:
+                    data, content = self.load(self.path(path))
+                except (VaultError, OSError) as error:
+                    if on_error is not None:
+                        on_error(error)
+                    continue
+                yield path, data, content
 
     def move(self, path, destination, expected_revision):
         with self.lock():

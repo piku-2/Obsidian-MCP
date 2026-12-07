@@ -301,3 +301,29 @@ ls -la "$CHECK_DIR/restored"
 ~~~
 
 本番へ反映する場合は MCP と直接編集するクライアントを停止し、現在の Vault を別の場所に保存してから、確認済みの復旧ファイルを反映します。MCP が必要とするアクセス権を確認してから再起動します。
+## 記憶検索 `recall` の並行検証
+
+`MCP_RECALL_DB` にSQLiteの絶対パスを設定したMCPサーバーで `recall` を利用できます。VaultのMarkdownを別の検証用ディレクトリに複製し、`System/MCP/Recall seed.md` の参照先7件を同じ相対パスで配置します。取り込みは出典と引用の一意性を照合し、登録した原文の版をSQLiteに保存します。DBとアーカイブの保存先にはVaultとリポジトリの外を指定します。
+
+```sh
+uv run --no-project --with-requirements requirements.txt python recall_store.py \
+  --db /path/to/preview.sqlite ingest /path/to/vault-copy --seed /path/to/Recall-seed.md
+
+MCP_RECALL_DB=/path/to/preview.sqlite \
+  uv run --no-project --with-requirements requirements.txt python server.py --stdio /path/to/vault-copy
+```
+
+Hermesにはこのstdioコマンドを検証用の別名で登録できます。HTTPで試す場合は、別のHTTPS接続先とその接続先用のOAuth設定で検証インスタンスを起動し、ChatGPTに検証用として追加します。コンテナではSQLiteを読み取り専用でマウントし、コンテナ側のパスを `MCP_RECALL_DB` に設定します。
+
+`recall` で現在の記録、履歴、引用を検索できます。過去の状態を調べるときは `as_of`、その時点までに知られていた根拠を調べるときは `known_on` を指定します。日付形式は `YYYY-MM-DD` です。根拠の全文は `fetch` の `version:<version_id>` または `evidence:<evidence_id>` で取得できます。
+
+別名、検索語、登録済みの項目で候補を絞り込みます。言い換えの検索を有効にするには、実行環境に `sentence-transformers` を用意し、端末上に保存済みの多言語モデルのディレクトリを `MCP_RECALL_EMBEDDING_MODEL` に指定します。
+
+原文と履歴を保存・復元するには、次の管理コマンドを使います。
+
+```sh
+uv run --no-project --with-requirements requirements.txt python recall_store.py \
+  --db /path/to/preview.sqlite export /path/to/recall.jsonl
+uv run --no-project --with-requirements requirements.txt python recall_store.py \
+  --db /path/to/restored.sqlite restore /path/to/recall.jsonl
+```

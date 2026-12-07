@@ -6,5 +6,9 @@
 !server.py
 !vault.py
 !backup.py
+!recall.py
+!recall_store.py
+!recall_schema.sql
 !tests/
 !tests/test_memory.py
+!tests/test_recall.py
