@@ -20,6 +20,7 @@ from fastmcp.server.auth import AccessToken, OAuthProxy
 from fastmcp.server.auth.providers.github import GitHubTokenVerifier
 
 from backup import backup, restore
+from recall_store import database
 from server import OwnerTokenVerifier, build_app, make_tools
 from vault import Vault, VaultError
 
@@ -192,6 +193,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         origin = "https://memory.example.net"
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
             "VAULT_PATH": root, "PUBLIC_BASE_URL": origin,
+            "MCP_RECALL_DB": str(Path(root) / "recall.sqlite"),
             "GITHUB_OWNER_ID": "123", "GITHUB_CLIENT_ID": "fixture",
             "GITHUB_CLIENT_SECRET": "fixture", "MCP_SIGNING_KEY": "a" * 64,
             "MCP_CLIENT_REDIRECT_URIS": json.dumps([
@@ -211,6 +213,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         }):
             from fastmcp import settings
 
+            with database(Path(root) / "recall.sqlite"):
+                pass
             with patch.object(settings, "home", Path(root) / "oauth"):
                 app = build_app()
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
@@ -336,3 +340,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         accepted = await client.post("/mcp", json=call, headers=headers)
                         self.assertEqual(accepted.status_code, 200, accepted.text)
                         self.assertEqual((Path(root) / "verified.md").read_text(encoding="utf-8"), "日本語")
+                        tools = await client.post("/mcp", headers=headers, json={
+                            "jsonrpc": "2.0", "id": 8, "method": "tools/list",
+                        })
+                        self.assertEqual(tools.status_code, 200, tools.text)
+                        self.assertIn("recall", {tool["name"] for tool in tools.json()["result"]["tools"]})
+                        recalled = await client.post("/mcp", headers=headers, json={
+                            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                            "params": {"name": "recall", "arguments": {"query": "Beaconの応答は確認済みですか？"}},
+                        })
+                        self.assertEqual(recalled.status_code, 200, recalled.text)
+                        self.assertEqual(recalled.json()["result"]["structuredContent"]["result"], "no_evidence")

@@ -81,6 +81,50 @@ class RecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(limited["items"][0]["evidence"][0]["quote"]), 1)
         self.assertEqual(self.query("Unknownzz99")["result"], "no_evidence")
 
+    def test_current_status_requires_the_asked_topic_in_dated_evidence(self):
+        opinion = self.claim("opinion", "new", "opinion", "新版は使いやすい。", "2026-12-06", "2026-12-06")
+        opinion["field"] = "inference.opinion"
+        self.seed["claims"].append(opinion)
+        self.note.write_bytes(self.note.read_bytes() + (
+            "新版は使いやすい。\n"
+            "# 2026-12-06 検証結果\n"
+            "Beaconは設定済み。Beaconからの応答は未確認。別のサービスへの接続は確認済み。\n"
+            "# 日付なし\n"
+            "Signalboxからの応答は確認済み。\n"
+        ).encode())
+        self.ingest(self.seed)
+        result = self.query("Beaconの応答は確認済みですか？")
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(len(result["items"]), 1)
+        passage = result["items"][0]
+        self.assertEqual(passage["recorded_status"], "unconfirmed")
+        self.assertEqual(passage["asserted_on"], "2026-12-06")
+        self.assertEqual(passage["evidence"][0]["quote"], "Beaconからの応答は未確認。")
+        for query in ["架空機器の応答は確認済みですか？", "Signalboxの応答は確認済みですか？",
+                      "エージェントの未知システムの応答は確認済みですか？"]:
+            with self.subTest(query=query):
+                self.assertEqual(self.query(query)["result"], "no_evidence")
+
+    def test_month_day_uses_only_relevant_years_and_honors_explicit_bounds(self):
+        query = "12月5日に、エージェントで何を試す予定だった？"
+        self.ingest(self.seed)
+        result = self.query(query)
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(result["resolved_date"], "2026-12-05")
+        self.note.write_bytes(self.note.read_bytes() + "予備機を試す予定。".encode())
+        self.seed["claims"].append(self.claim("earlier_plan", "backup", "planned",
+                                              "予備機を試す予定。", "2025-12-05", "2025-12-05"))
+        self.ingest(self.seed)
+        result = self.query(query)
+        self.assertEqual(result["result"], "ambiguous")
+        self.assertEqual(result["candidate_dates"], ["2025-12-05", "2026-12-05"])
+        self.assertNotIn("resolved_date", result)
+        bound = self.query(query, as_of="2025-12-31")
+        self.assertEqual(bound["resolved_date"], "2025-12-05")
+        explicit = self.query(query, period_from="2026-12-05", period_to="2026-12-06")
+        self.assertEqual(explicit["result"], "ok")
+        self.assertEqual([item["claim_id"] for item in explicit["items"]], ["plan"])
+
     def test_archive_round_trip_and_rename(self):
         self.ingest(self.seed)
         self.note.rename(self.root / "Renamed.md")

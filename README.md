@@ -315,7 +315,7 @@ MCP_RECALL_DB=/path/to/preview.sqlite \
 
 Hermesにはこのstdioコマンドを検証用の別名で登録できます。HTTPで試す場合は、別のHTTPS接続先とその接続先用のOAuth設定で検証インスタンスを起動し、ChatGPTに検証用として追加します。コンテナではSQLiteを読み取り専用でマウントし、コンテナ側のパスを `MCP_RECALL_DB` に設定します。
 
-`recall` で現在の記録、履歴、引用を検索できます。過去の状態を調べるときは `as_of`、その時点までに知られていた根拠を調べるときは `known_on` を指定します。日付形式は `YYYY-MM-DD` です。根拠の全文は `fetch` の `version:<version_id>` または `evidence:<evidence_id>` で取得できます。
+`recall` で現在の記録、履歴、引用を検索できます。過去の状態を調べるときは `as_of`、その時点までに知られていた根拠を調べるときは `known_on` を指定します。日付形式は `YYYY-MM-DD` です。検索文の月日から年が一意に決まる場合は `resolved_date` を返し、複数年に候補がある場合は `candidate_dates` を添えて `ambiguous` を返します。現在の状態を裏付ける構造化記録が見つからない場合は、話題・状態・日付が分かる原文を探します。根拠の全文は `fetch` の `version:<version_id>` または `evidence:<evidence_id>` で取得できます。
 
 別名、検索語、登録済みの項目で候補を絞り込みます。言い換えの検索を有効にするには、実行環境に `sentence-transformers` を用意し、端末上に保存済みの多言語モデルのディレクトリを `MCP_RECALL_EMBEDDING_MODEL` に指定します。
 

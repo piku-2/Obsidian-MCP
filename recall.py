@@ -17,19 +17,29 @@ from vault import VaultError
 LOGGER = logging.getLogger(__name__)
 TOKYO = ZoneInfo("Asia/Tokyo")
 DATE = re.compile(r"(?<!\d)(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?")
+MONTH_DAY = re.compile(r"(?<!\d)(\d{1,2})月\s*(\d{1,2})日")
 QUOTE = re.compile(r"原文|引用|なんて書い|何と書い|何と言|発言|verbatim|\bquote\b")
 PLAN = re.compile(r"予定|つもり|計画|\bplan(?:ned)?\b")
 HISTORY = re.compile(r"記録上|いつ|当時|以前|帰宅後|何回|履歴|過去|\bhistory\b|\bwhen\b")
 CURRENT = re.compile(r"今|現行|現在|もう|手続き済み|\bcurrent\b|\bnow\b")
+CHECK = re.compile(r"確認(?:された|できた|できている|した|済み|済)|検証(?:した|済み)|verification|verified|confirmed")
+UNCHECKED = re.compile(r"未確認|確認でき(?:ていない|なかった|ず)|確認していない|未検証|\bnot (?:yet )?(?:confirmed|verified)\b|\bunconfirmed\b")
+RESPONSE = re.compile(r"応答|返信|\brepl(?:y|ies)\b|\bresponse\b")
 FIELDS = {
     "inference.model": re.compile(r"モデル|プロバイダ|\bmodel\b|\bprovider\b"),
-    "inference.opinion": re.compile(r"応答|感想|評価|\bopinion\b"),
+    "inference.opinion": re.compile(r"感想|評価|\bopinion\b"),
     "education.leave": re.compile(r"休学|leave of absence"),
     "work.opinion": re.compile(r"評価|感想|どう思|レビュー|\breview\b|\bopinion\b"),
     "work.watched": re.compile(r"見た日|観た日|鑑賞|何回|\bwatched\b"),
 }
 MULTIPLE = {"work.opinion", "work.watched", "inference.opinion"}
 MEDIA = {"movie": ("映画", "movie"), "manga": ("漫画", "マンガ", "manga")}
+QUERY_WORDS = {
+    "サーバー", "記録", "記録上", "応答", "確認", "確認済", "確認済み", "済み", "実際",
+    "状況", "状態", "結果", "本人", "開始", "当初", "それぞれ", "版",
+    "a", "an", "are", "did", "does", "for", "has", "i", "is", "it", "of", "on", "the", "to",
+    "was", "were", "what", "whether", "with", "you", "check", "response",
+}
 
 
 def normalize(text):
@@ -128,11 +138,29 @@ def select_claims(conn, as_of, known_on, period_from, period_to, mode):
 
 
 def terms(value):
-    return re.findall(r"[a-z0-9][a-z0-9_.-]*|[一-龯々ァ-ヶー]{2,}", normalize(value))
+    return set(re.findall(r"[a-z0-9]+(?:[_.-][a-z0-9]+)*|[一-龯々]{2,}|[ァ-ヶー]{2,}",
+                          normalize(value))) - QUERY_WORDS
 
 
-def keywords(query, options):
-    return sum(1 for word in set(terms(query)) if len(word) >= 2 and word in options)
+def contains(text, word):
+    if word.isascii():
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", text))
+    return word in text
+
+
+def query_topics(query, aliases):
+    remaining = DATE.sub(" ", query)
+    for pattern in (MONTH_DAY, QUOTE, PLAN, HISTORY, CURRENT, CHECK, UNCHECKED):
+        remaining = pattern.sub(" ", remaining)
+    for field, pattern in FIELDS.items():
+        # A field-specific term such as 休学 can be the topic itself.
+        if field != "education.leave":
+            remaining = pattern.sub(" ", remaining)
+    for word in sorted(aliases | {value for words in MEDIA.values() for value in words},
+                       key=len, reverse=True):
+        if contains(remaining, word):
+            remaining = remaining.replace(word, " ")
+    return terms(remaining)
 
 
 @lru_cache(maxsize=1)
@@ -156,19 +184,20 @@ def semantic_candidates(directory, query, texts):
 
 
 def structured_candidates(conn, claims, query, embedding_model):
-    names = defaultdict(list)
-    for alias in conn.execute("SELECT subject_id, alias FROM aliases"):
-        names[alias["subject_id"]].append(normalize(alias["alias"]))
-    for claim in claims:
-        names[claim["subject_id"]].append(normalize(claim["label"]))
+    names = defaultdict(set)
+    for item in conn.execute("SELECT subject_id, alias FROM aliases UNION SELECT subject_id, label FROM subjects"):
+        names[item["subject_id"]].add(normalize(item["alias"]))
     matched_subjects = {subject for subject, aliases in names.items()
-                        if any(alias and alias in query for alias in aliases)}
+                        if any(alias and contains(query, alias) for alias in aliases)}
+    aliases = {alias for subject in matched_subjects for alias in names[subject]
+               if alias and contains(query, alias)}
     requested_media = {medium for medium, words in MEDIA.items()
                        if any(word in query for word in words)}
     fields = {field for field, pattern in FIELDS.items() if pattern.search(query)}
     if QUOTE.search(query) and "inference.model" in fields:
         fields.add("inference.opinion")
         fields.discard("inference.model")
+    topics = query_topics(query, aliases)
     scoped = []
     matching_fields = set()
     for claim in claims:
@@ -179,43 +208,81 @@ def structured_candidates(conn, claims, query, embedding_model):
             continue
         if fields and claim["field"] not in fields:
             continue
-        scoped.append(claim)
-        combined = normalize(" ".join([claim["field"], claim["label"], *names[claim["subject_id"]],
-                                      json.dumps(claim["detail"], ensure_ascii=False),
+        combined = normalize(" ".join([json.dumps(claim["detail"], ensure_ascii=False),
                                       *(item["quote"] for item in claim["evidence"])]))
-        if keywords(query, combined) or matched_subjects or fields:
+        if RESPONSE.search(query) and not RESPONSE.search(combined):
+            continue
+        scoped.append(claim)
+        if (topics and all(contains(combined, word) for word in topics)
+                or not topics and matched_subjects and (
+                    fields or RESPONSE.search(query) or PLAN.search(query) and claim["status"] == "planned"
+                )):
             matching_fields.add((claim["subject_id"], claim["field"]))
-    if not matching_fields:
+    if not matching_fields and not any(word.isascii() or re.search(r"[ァ-ヶ]", word) for word in topics):
         texts = [" ".join([claim["label"], claim["field"],
                            *(item["quote"] for item in claim["evidence"])]) for claim in scoped]
         for index in semantic_candidates(embedding_model, query, texts):
             claim = scoped[index]
             matching_fields.add((claim["subject_id"], claim["field"]))
-    return [claim for claim in scoped if (claim["subject_id"], claim["field"]) in matching_fields]
+    return [claim for claim in scoped if (claim["subject_id"], claim["field"]) in matching_fields], topics, aliases
 
 
-def raw_matches(conn, query):
-    matches = []
-    words = sorted(set(terms(query)), key=lambda word: (-len(word), word))
-    if not words:
+def raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from, period_to):
+    if not topics:
         return []
+    matches = []
     for row in conn.execute(f"""
         SELECT o.path, o.version_id, v.body FROM ({LATEST}) AS o
           JOIN source_versions AS v USING (version_id) ORDER BY o.path
     """):
         content = row["body"].decode("utf-8")
-        folded = normalize(content)
-        path = normalize(row["path"])
-        word = next((part for part in [query, *words] if part in folded or part in path), None)
-        if word is None:
+        if aliases and not any(contains(normalize(row["path"] + "\n" + content), alias) for alias in aliases):
             continue
-        # Match original lines to keep the excerpt byte-for-byte identical to the stored text.
-        quote = next((line for line in content.splitlines() if word in normalize(line)), "")
-        matches.append((-(len(word) + (10 if word == query else 0)), {
-            "evidence": [{"version_id": row["version_id"], "path": row["path"],
-                          "quote": quote, "evidence_on": None}],
-        }))
-    return [match for _, match in sorted(matches, key=lambda value: value[0])]
+        heading_date = None
+        for line in content.splitlines():
+            line_date = DATE.search(normalize(line))
+            dated_heading = line_date and re.match(r"^(?:#+\s*|>\s*)?\d{4}", line.strip())
+            if line.lstrip().startswith("#"):
+                heading_date = None
+            if dated_heading:
+                try:
+                    heading_date = date(*map(int, line_date.groups())).isoformat()
+                except ValueError:
+                    heading_date = None
+            for part in re.findall(r"[^。！？!?]+[。！？!?]*", line):
+                quote = part.strip()
+                folded = normalize(quote)
+                if not all(contains(folded, word) for word in topics):
+                    continue
+                if RESPONSE.search(query) and not RESPONSE.search(folded):
+                    continue
+                if PLAN.search(query) and not PLAN.search(folded):
+                    continue
+                if mode == "current" and CHECK.search(query) and not (UNCHECKED.search(folded) or CHECK.search(folded)):
+                    continue
+                status = ("unconfirmed" if UNCHECKED.search(folded) else
+                          "confirmed" if CHECK.search(folded) else None)
+                day = heading_date
+                passage_date = DATE.search(folded)
+                if passage_date:
+                    try:
+                        day = date(*map(int, passage_date.groups())).isoformat()
+                    except ValueError:
+                        continue
+                if mode == "current" and (not status or not day):
+                    continue
+                if ((as_of and (not day or day > as_of))
+                        or (known_on and (not day or day > known_on))
+                        or (period_from and (not day or day < period_from))
+                        or (period_to and (not day or day >= period_to))):
+                    continue
+                item = {"asserted_on": day, "evidence": [{
+                    "version_id": row["version_id"], "path": row["path"], "quote": quote, "evidence_on": day,
+                }]}
+                if status:
+                    item["recorded_status"] = status
+                matches.append(item)
+    return matches
 
 
 def resolve_current(claims, relations):
@@ -234,6 +301,24 @@ def resolve_current(claims, relations):
     return [claim for claim in claims if claim["claim_id"] not in excluded]
 
 
+def resolve_month_day(partial, claims, passages):
+    month_day = f"{partial[0]:02d}-{partial[1]:02d}"
+
+    def matching(items):
+        by_date = defaultdict(list)
+        for item in items:
+            day = item.get("detail", {}).get("event_on") or item.get("asserted_on")
+            if day and day.endswith(month_day):
+                by_date[day].append(item)
+        return by_date
+
+    structured = matching(claims)
+    raw = matching(passages)
+    options = sorted(structured.keys() | raw.keys())
+    candidates = [item for day in options for item in (structured.get(day) or raw[day])]
+    return candidates, options
+
+
 def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, period_from=None,
            period_to=None, max_items=5, max_excerpt_chars=1200, *, embedding_model=None):
     query = normalize(query)
@@ -244,30 +329,41 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
     if not 1 <= max_items <= 50 or not 0 <= max_excerpt_chars <= 12000:
         raise VaultError("Use 1–50 items and 0–12000 excerpt characters.")
     ambiguity = None
+    resolved_date = None
+    partial = None
+    possible_dates = []
     try:
         for value in (as_of, known_on, period_from, period_to):
             calendar_date(value)
         date_mentions = list(DATE.finditer(query))
+        short_dates = list(MONTH_DAY.finditer(DATE.sub(" ", query)))
+        explicit_period = period_from is not None or period_to is not None
+        if not explicit_period and not date_mentions and len(short_dates) == 1:
+            partial = tuple(map(int, short_dates[0].groups()))
+            date(2000, *partial)
+        elif not explicit_period and short_dates:
+            ambiguity = "Specify a period for multiple dates."
         if mode == "auto":
             if QUOTE.search(query):
                 mode = "quote"
-            elif HISTORY.search(query) or period_from or period_to:
+            elif HISTORY.search(query) or explicit_period or partial and not CURRENT.search(query):
                 mode = "history"
             else:
                 mode = "current"
-            if date_mentions and not any((as_of, known_on, period_from, period_to)):
+            if date_mentions and not (explicit_period or as_of):
                 if len(date_mentions) == 1:
                     year, month, day = map(int, date_mentions[0].groups())
                     mentioned = date(year, month, day)
+                    resolved_date = mentioned.isoformat()
                     if mode == "current":
-                        as_of = mentioned.isoformat()
+                        as_of = resolved_date
                     else:
                         period_from = mentioned.isoformat()
                         period_to = (mentioned + timedelta(days=1)).isoformat()
                 else:
                     ambiguity = "Specify as_of or an explicit period for multiple dates."
             elif not any((as_of, known_on, period_from, period_to)) and re.search(
-                r"\d{1,2}月\d{1,2}日|\b(yesterday|last week)\b|昨日|先月|先週", query
+                r"\b(yesterday|last week)\b|昨日|先月|先週", query
             ):
                 ambiguity = "Specify the calendar period for this time expression."
         if period_from and period_to and period_from >= period_to:
@@ -275,14 +371,15 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
     except ValueError as error:
         raise VaultError(str(error)) from None
 
-    explicit_time = any((as_of, known_on, period_from, period_to)) or bool(date_mentions)
-    if mode == "current" and as_of is None:
+    if mode == "current" and as_of is None and not partial:
         as_of = datetime.now(TOKYO).date().isoformat()
 
     try:
         with database(path, read_only=True) as conn:
-            claims = select_claims(conn, as_of, known_on, period_from, period_to, mode)
-            candidates = structured_candidates(conn, claims, query, embedding_model)
+            # The date of a historical state has to be inferred before its validity interval is checked.
+            selection_mode = "history" if partial and mode == "current" else mode
+            claims = select_claims(conn, as_of, known_on, period_from, period_to, selection_mode)
+            candidates, topics, aliases = structured_candidates(conn, claims, query, embedding_model)
             if mode == "history" and PLAN.search(query):
                 candidates = [claim for claim in candidates if claim["status"] == "planned"]
             if mode == "quote":
@@ -291,10 +388,25 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
                 if any(claim["status"] == "opinion" for claim in candidates) and not PLAN.search(query):
                     candidates = [claim for claim in candidates if claim["status"] == "opinion"]
             relations = [dict(row) for row in conn.execute("SELECT * FROM claim_relations")]
-            if mode == "current":
+            if mode == "current" and not partial:
                 candidates = resolve_current(candidates, relations)
-            if not candidates and not explicit_time and not CURRENT.search(query) and mode != "quote":
-                candidates = raw_matches(conn, query)
+            raw = []
+            if mode != "quote" and (not candidates or partial):
+                raw = raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from, period_to)
+            if partial:
+                candidates, possible_dates = resolve_month_day(partial, candidates, raw)
+                if len(possible_dates) == 1:
+                    resolved_date = possible_dates[0]
+                    if mode == "current" and candidates and "claim_id" in candidates[0]:
+                        candidates = resolve_current([
+                            item for item in candidates
+                            if (not item["effective_from"] or item["effective_from"] <= resolved_date)
+                            and (not item["effective_to"] or resolved_date < item["effective_to"])
+                        ], relations)
+                elif possible_dates:
+                    ambiguity = "Related records match this month and day in multiple years."
+            elif not candidates:
+                candidates = raw
     except (sqlite3.Error, ValueError) as error:
         raise VaultError("Recall database is unavailable.") from error
 
@@ -308,6 +420,8 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
                           for (_, field), group in groups.items() if field not in MULTIPLE)
         if conflicting:
             ambiguity = "Conflicting accepted records have no applicable update or correction."
+        if len({item["recorded_status"] for item in candidates if "recorded_status" in item}) > 1:
+            ambiguity = ambiguity or "Relevant dated passages disagree on the recorded status."
     if len({field for _, field in groups}) > 1 and not any(
         token in query for token in ("それぞれ", "すべて", "まとめ", "each", "all ")
     ):
@@ -332,4 +446,8 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
               "mode_used": mode, "items": items, "truncated": truncated}
     if ambiguity:
         result["ambiguity"] = ambiguity
+    if resolved_date:
+        result["resolved_date"] = resolved_date
+    if len(possible_dates) > 1:
+        result["candidate_dates"] = possible_dates
     return result
