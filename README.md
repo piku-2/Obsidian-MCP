@@ -8,7 +8,7 @@ Obsidian の Vault を MCP クライアントから検索・読み書きでき�
 
 ## Windows・iPhone・iPad と同じ Vault を使う構成
 
-3 端末の Obsidian に [Self-hosted LiveSync](https://community.obsidian.md/plugins/obsidian-livesync) を入れ、自宅の CouchDB に接続します。サーバー側は `compose.livesync.yaml` で CouchDB と [LiveSync CLI](https://github.com/vrtmrz/obsidian-livesync/blob/main/src/apps/cli/README.md) を動かし、`/opt/memory` を双方向同期します。MCP の読み書き先も `/opt/memory` です。Obsidian Sync の契約は不要です。
+3 端末の Obsidian に [Self-hosted LiveSync](https://community.obsidian.md/plugins/obsidian-livesync) を入れ、自宅の CouchDB に接続します。サーバー側は `compose.livesync.yaml` で CouchDB と [LiveSync CLI](https://github.com/vrtmrz/obsidian-livesync/blob/main/src/apps/cli/README.md) を動かし、`/home/watariku/memory` を双方向同期します。MCP の読み書き先も `/home/watariku/memory` です。Obsidian Sync の契約は不要です。
 
 CouchDB は `127.0.0.1:15984` で待ち受けます。端末からの HTTPS 接続には `sudo tailscale serve --bg --https=8458 http://127.0.0.1:15984` を使います。Tailscale Serve が表示する HTTPS URL を使い、各端末では既存の同期への参加を選んで、サーバーのノートを取得します。データベース名は `memory` です。サーバー側の接続設定と初回同期前のバックアップは `.livesync-state/` にあります。 [LiveSync のセットアップ手順](https://github.com/vrtmrz/obsidian-livesync/blob/main/docs/quick_setup.md)
 
@@ -115,31 +115,31 @@ Copilot を使う PC に、上の手順で uv と Obsidian MCP を用意しま�
 # Antigravity CLI
 agy mcp add --type stdio obsidian -- /usr/bin/uv run --no-project --python 3.14 \
   --with-requirements /opt/obsidian-mcp/requirements.txt \
-  python /opt/obsidian-mcp/server.py --stdio /opt/memory
+  python /opt/obsidian-mcp/server.py --stdio /home/watariku/memory
 
 # Gemini CLI
 gemini mcp add --scope user --transport stdio obsidian /usr/bin/uv run -- --no-project --python 3.14 \
   --with-requirements /opt/obsidian-mcp/requirements.txt \
-  python /opt/obsidian-mcp/server.py --stdio /opt/memory
+  python /opt/obsidian-mcp/server.py --stdio /home/watariku/memory
 
 # Claude Code
 claude mcp add --scope user --transport stdio obsidian -- /usr/bin/uv run --no-project --python 3.14 \
   --with-requirements /opt/obsidian-mcp/requirements.txt \
-  python /opt/obsidian-mcp/server.py --stdio /opt/memory
+  python /opt/obsidian-mcp/server.py --stdio /home/watariku/memory
 ~~~
 
 [Antigravity CLI の MCP 設定](https://antigravity.google/docs/cli/mcp/) · [Gemini CLI の MCP 設定](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) · [Claude Code の MCP 設定](https://code.claude.com/docs/en/mcp)
 
 ## リモートから接続する
 
-リモート接続は Streamable HTTP を使い、GitHub OAuth で設定済みの本人アカウントだけに許可します。HTTP モードは GitHub OAuth App の認証情報が空なら起動を停止します。以下は自宅の Arch Linux で、ノートを `/opt/memory` に置く構成です。
+リモート接続は Streamable HTTP を使い、GitHub OAuth で設定済みの本人アカウントだけに許可します。HTTP モードは GitHub OAuth App の認証情報が空なら起動を停止します。以下は自宅の Arch Linux で、ノートを `/home/watariku/memory` に置く構成です。
 
 ### 既存の HTTPS プロキシがある場合
 
 下記の GitHub OAuth と `.env` の設定を済ませ、リポジトリ直下から uv で起動します。HTTPS プロキシの転送先は `http://127.0.0.1:8000` です。`PUBLIC_BASE_URL` にはクライアントが使う HTTPS オリジンを設定し、GitHub OAuth のコールバックと MCP のメタデータも同じホストを使います。
 
 ~~~sh
-VAULT_PATH=/opt/memory FASTMCP_HOME="$PWD/oauth-state" \
+VAULT_PATH=/home/watariku/memory FASTMCP_HOME="$PWD/oauth-state" \
   uv run --no-project --with-requirements requirements.txt --env-file .env \
   python server.py --host 127.0.0.1
 ~~~
@@ -161,11 +161,11 @@ docker info
 docker compose version
 ~~~
 
-Vault が新規の場合だけ sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /opt/memory で作ります。既存の Vault は Git 管理の外に置き、所有権・アクセス権を維持し、MCP_UID と MCP_GID に指定するユーザーで必要な読み書きができるか先に確認します。MCP が作るファイルとディレクトリは原則そのユーザー専用です。
+Vault が新規の場合だけ install -d -m 0700 /home/watariku/memory で作ります。既存の Vault は Git 管理の外に置き、所有権・アクセス権を維持し、MCP_UID と MCP_GID に指定するユーザーで必要な読み書きができるか先に確認します。MCP が作るファイルとディレクトリは原則そのユーザー専用です。
 
 ~~~sh
 sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" \
-  /opt/obsidian-mcp-state /opt/memory-backups
+  /opt/obsidian-mcp-state /home/watariku/memory-backups
 cd ~/obsidian-mcp
 (umask 077; cp -n .env.example .env)
 id -u
@@ -286,10 +286,10 @@ systemctl --user list-timers obsidian-memory-backup.timer
 
 ### アーカイブからの復旧
 
-先に空の検証先へ展開し、内容を確認します。次の例では /opt/memory-backups のアーカイブを使い、現在の Vault をコンテナにマウントせずに復旧確認します。
+先に空の検証先へ展開し、内容を確認します。次の例では /home/watariku/memory-backups のアーカイブを使い、現在の Vault をコンテナにマウントせずに復旧確認します。
 
 ~~~sh
-BACKUPS=/opt/memory-backups
+BACKUPS=/home/watariku/memory-backups
 ARCHIVE=memory-YYYYMMDDTHHMMSSZ-XXXXXXXX.tar.gz
 CHECK_DIR=$(mktemp -d)
 IMAGE=$(docker compose images -q mcp)

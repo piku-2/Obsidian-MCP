@@ -22,7 +22,7 @@ services:
       - ./.livesync-state/cli:/data
       - ./.livesync-state/settings.json:/run/livesync-settings.json:ro
       - type: bind
-        source: /opt/memory
+        source: /home/watariku/memory
         target: /vault
         bind:
           create_host_path: false

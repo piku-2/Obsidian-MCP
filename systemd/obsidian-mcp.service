@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=/opt/obsidian-mcp
-Environment=VAULT_PATH=/opt/memory
+Environment=VAULT_PATH=/home/watariku/memory
 Environment=FASTMCP_HOME=/opt/obsidian-mcp/oauth-state
 UMask=0077
 ExecStart=/usr/bin/uv run --no-project --with-requirements requirements.txt --env-file .env python server.py --host 127.0.0.1

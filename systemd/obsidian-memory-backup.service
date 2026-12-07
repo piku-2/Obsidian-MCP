@@ -4,5 +4,5 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/obsidian-mcp
+WorkingDirectory=/opt/obsidian-mcp
 ExecStart=/usr/bin/docker compose run --rm --no-deps backup

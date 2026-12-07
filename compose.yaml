@@ -14,7 +14,7 @@ services:
     security_opt: [no-new-privileges:true]
     volumes:
       - type: bind
-        source: /opt/memory
+        source: /home/watariku/memory
         target: /vault
         bind:
           create_host_path: false
@@ -46,12 +46,12 @@ services:
     command: ["python", "backup.py", "backup", "/vault", "/backups"]
     volumes:
       - type: bind
-        source: /opt/memory
+        source: /home/watariku/memory
         target: /vault
         bind:
           create_host_path: false
       - type: bind
-        source: "${MCP_BACKUP_DIR:-/opt/memory-backups}"
+        source: "${MCP_BACKUP_DIR:-/home/watariku/memory-backups}"
         target: /backups
         bind:
           create_host_path: false
