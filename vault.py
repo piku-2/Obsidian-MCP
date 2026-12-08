@@ -25,6 +25,13 @@ class VaultError(Exception):
     pass
 
 
+def excluded_type(info):
+    return (getattr(info, "st_file_attributes", 0) & 0x400
+            or stat.S_ISLNK(info.st_mode)
+            or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+            or stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
+
+
 def checked_type(path):
     try:
         info = path.lstat()
@@ -66,6 +73,10 @@ def append_only(content):
 
 def revision(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def atomic_write(path, data):
@@ -131,11 +142,21 @@ class Vault:
         return target
 
     @staticmethod
-    def load(path):
+    def load(path, *, stable=None):
         if checked_type(path) != "file":
             raise VaultError("Note not found.")
-        with path.open("rb") as handle:
+        def open_note(name, flags):
+            return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+        with open(path, "rb", opener=open_note) as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or excluded_type(opened):
+                raise VaultError("Links and special files are forbidden.")
+            if stable is not None and file_stamp(opened) != file_stamp(stable):
+                raise VaultError("Note changed during scan.")
             data = handle.read(MAX_BYTES + 1)
+            if stable is not None and file_stamp(os.fstat(handle.fileno())) != file_stamp(stable):
+                raise VaultError("Note changed during scan.")
         if len(data) > MAX_BYTES:
             raise VaultError("Note exceeds 1 MiB.")
         try:
@@ -237,13 +258,34 @@ class Vault:
 
     def markdown(self, on_error=None):
         """Yield validated Markdown in search order. The caller owns locking."""
-        for folder, dirs, names in os.walk(self.root, followlinks=False, onerror=on_error):
+        directories = {}
+
+        def record_directory(node):
+            try:
+                info = node.lstat()
+                if not stat.S_ISDIR(info.st_mode) or excluded_type(info):
+                    return False
+                if on_error is not None:
+                    directories[node] = file_stamp(info)
+                return True
+            except OSError as error:
+                if on_error is not None:
+                    on_error(node.relative_to(self.root).as_posix(), error)
+                return False
+
+        def walk_error(error):
+            if on_error is not None:
+                on_error(Path(error.filename).relative_to(self.root).as_posix(), error)
+
+        if on_error is not None and not record_directory(self.root):
+            on_error(".", VaultError("Vault root became unavailable during scan."))
+            return
+        for folder, dirs, names in os.walk(self.root, followlinks=False, onerror=walk_error):
             dirs[:] = sorted(
                 name for name in dirs
                 if name.casefold() not in RESERVED
                 and not name.casefold().startswith(".memory-mcp-")
-                and not (Path(folder) / name).is_symlink()
-                and not (Path(folder) / name).is_junction()
+                and record_directory(Path(folder) / name)
             )
             for name in sorted(names):
                 if not name.lower().endswith(".md"):
@@ -251,12 +293,27 @@ class Vault:
                 node = Path(folder) / name
                 path = node.relative_to(self.root).as_posix()
                 try:
-                    data, content = self.load(self.path(path))
-                except (VaultError, OSError) as error:
+                    info = node.lstat()
+                    if excluded_type(info) or name.casefold().startswith(".memory-mcp-"):
+                        continue
+                    data, content = self.load(self.path(path), stable=info if on_error else None)
+                    if on_error and file_stamp(self.path(path).lstat()) != file_stamp(info):
+                        raise VaultError("Note changed during scan.")
+                except (VaultError, OSError, UnicodeError) as error:
                     if on_error is not None:
-                        on_error(error)
+                        on_error(path, error)
                     continue
                 yield path, data, content
+
+        # LiveSync edits the tree outside the MCP lock. Do not infer deletions
+        # from a directory listing that may have missed a concurrent rename.
+        for node, before in directories.items():
+            path = node.relative_to(self.root).as_posix()
+            try:
+                if file_stamp(node.lstat()) != before:
+                    raise VaultError("Directory changed during scan.")
+            except (VaultError, OSError) as error:
+                on_error(path, error)
 
     def move(self, path, destination, expected_revision):
         with self.lock():

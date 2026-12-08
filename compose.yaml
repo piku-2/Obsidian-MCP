@@ -43,7 +43,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    command: ["python", "backup.py", "backup", "/vault", "/backups"]
+    command: ["python", "backup.py", "backup", "/vault", "/backups", "--recall-db", "/recall-state/recall.sqlite"]
     volumes:
       - type: bind
         source: /home/watariku/memory
@@ -53,6 +53,12 @@ services:
       - type: bind
         source: "${MCP_BACKUP_DIR:-/home/watariku/memory-backups}"
         target: /backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/obsidian-mcp-state
+        target: /recall-state
+        read_only: true
         bind:
           create_host_path: false
 

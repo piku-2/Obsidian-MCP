@@ -194,8 +194,7 @@ def structured_candidates(conn, claims, query, embedding_model):
     requested_media = {medium for medium, words in MEDIA.items()
                        if any(word in query for word in words)}
     fields = {field for field, pattern in FIELDS.items() if pattern.search(query)}
-    if QUOTE.search(query) and "inference.model" in fields:
-        fields.add("inference.opinion")
+    if QUOTE.search(query) and "inference.opinion" in fields:
         fields.discard("inference.model")
     topics = query_topics(query, aliases)
     scoped = []
@@ -204,7 +203,7 @@ def structured_candidates(conn, claims, query, embedding_model):
         if matched_subjects and claim["subject_id"] not in matched_subjects:
             continue
         medium = claim["detail"].get("media")
-        if medium and requested_media and medium not in requested_media:
+        if claim["kind"] == "work" and requested_media and medium not in requested_media:
             continue
         if fields and claim["field"] not in fields:
             continue
@@ -215,10 +214,12 @@ def structured_candidates(conn, claims, query, embedding_model):
         scoped.append(claim)
         if (topics and all(contains(combined, word) for word in topics)
                 or not topics and matched_subjects and (
-                    fields or RESPONSE.search(query) or PLAN.search(query) and claim["status"] == "planned"
+                    fields or QUOTE.search(query) or RESPONSE.search(query)
+                    or PLAN.search(query) and claim["status"] == "planned"
                 )):
             matching_fields.add((claim["subject_id"], claim["field"]))
-    if not matching_fields and not any(word.isascii() or re.search(r"[ァ-ヶ]", word) for word in topics):
+    if (not matching_fields and len(matched_subjects) == 1
+            and not any(word.isascii() or re.search(r"[ァ-ヶ]", word) for word in topics)):
         texts = [" ".join([claim["label"], claim["field"],
                            *(item["quote"] for item in claim["evidence"])]) for claim in scoped]
         for index in semantic_candidates(embedding_model, query, texts):
@@ -236,14 +237,18 @@ def raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from
           JOIN source_versions AS v USING (version_id) ORDER BY o.path
     """):
         content = row["body"].decode("utf-8")
-        if aliases and not any(contains(normalize(row["path"] + "\n" + content), alias) for alias in aliases):
-            continue
+        path_scope = normalize(row["path"])
+        headings = {}
         heading_date = None
         for line in content.splitlines():
             line_date = DATE.search(normalize(line))
             dated_heading = line_date and re.match(r"^(?:#+\s*|>\s*)?\d{4}", line.strip())
-            if line.lstrip().startswith("#"):
+            heading = re.match(r"^\s*(#{1,6})\s+(.+)", line)
+            if heading:
                 heading_date = None
+                level = len(heading[1])
+                headings = {depth: text for depth, text in headings.items() if depth < level}
+                headings[level] = normalize(heading[2])
             if dated_heading:
                 try:
                     heading_date = date(*map(int, line_date.groups())).isoformat()
@@ -252,6 +257,10 @@ def raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from
             for part in re.findall(r"[^。！？!?]+[。！？!?]*", line):
                 quote = part.strip()
                 folded = normalize(quote)
+                if aliases and not any(
+                    contains(text, alias) for text in (folded, path_scope, *headings.values()) for alias in aliases
+                ):
+                    continue
                 if not all(contains(folded, word) for word in topics):
                     continue
                 if RESPONSE.search(query) and not RESPONSE.search(folded):
@@ -380,12 +389,12 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
             selection_mode = "history" if partial and mode == "current" else mode
             claims = select_claims(conn, as_of, known_on, period_from, period_to, selection_mode)
             candidates, topics, aliases = structured_candidates(conn, claims, query, embedding_model)
-            if mode == "history" and PLAN.search(query):
+            if mode in {"history", "quote"} and PLAN.search(query):
                 candidates = [claim for claim in candidates if claim["status"] == "planned"]
             if mode == "quote":
                 if "本人" in query or re.search(r"\bowner\b", query):
                     candidates = [claim for claim in candidates if claim["provenance"] == "owner_statement"]
-                if any(claim["status"] == "opinion" for claim in candidates) and not PLAN.search(query):
+                if FIELDS["work.opinion"].search(query):
                     candidates = [claim for claim in candidates if claim["status"] == "opinion"]
             relations = [dict(row) for row in conn.execute("SELECT * FROM claim_relations")]
             if mode == "current" and not partial:
@@ -427,7 +436,7 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
     ):
         ambiguity = ambiguity or "Specify which topic or kind of record you mean."
     subjects = {claim["subject_id"]: claim["label"] for claim in candidates if "claim_id" in claim}
-    if mode == "current" and len(set(subjects.values())) > 1 and not any(
+    if len(subjects) > 1 and not any(
         token in query for token in ("それぞれ", "すべて", "まとめ", "each", "all ")
     ):
         ambiguity = ambiguity or "Specify which subject you mean."

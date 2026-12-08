@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import uuid
 
 from vault import Vault, VaultError, revision
@@ -46,10 +47,12 @@ def calendar_date(value):
 
 
 @contextmanager
-def database(path, *, read_only=False):
+def database(path, *, read_only=False, require_existing=False):
     target = Path(path).expanduser().resolve()
     if read_only:
         conn = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)
+    elif require_existing:
+        conn = sqlite3.connect(target.as_uri() + "?mode=rw", uri=True, isolation_level=None)
     else:
         conn = sqlite3.connect(target, isolation_level=None)
     with closing(conn):
@@ -62,7 +65,7 @@ def database(path, *, read_only=False):
             conn.execute("BEGIN")
         with conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0 and not read_only:
+            if version == 0 and not (read_only or require_existing):
                 sql = SCHEMA.read_text(encoding="utf-8")
                 statement = ""
                 for line in sql.splitlines(keepends=True):
@@ -92,14 +95,20 @@ def observe(conn, source_id, version_id, path, now):
     })
 
 
-def scan(conn, vault):
+def scan(conn, vault, *, report_error=None):
     errors = []
-    with vault.lock():
-        files = {path: (revision(data), data) for path, data, _ in vault.markdown(errors.append)}
-    now = timestamp()
+
+    def record_error(path, error):
+        errors.append(path)
+        if report_error is not None:
+            report_error(path, error)
+
     current = {row["path"]: row for row in conn.execute(f"""
         SELECT o.*, v.sha256 FROM ({LATEST}) AS o JOIN source_versions AS v USING (version_id)
     """)}
+    with vault.lock():
+        files = {path: (revision(data), data) for path, data, _ in vault.markdown(record_error)}
+    now = timestamp()
     missing = current.keys() - files.keys()
     incoming = files.keys() - current.keys()
     old_hashes = defaultdict(list)
@@ -109,7 +118,13 @@ def scan(conn, vault):
     versions = {}
     for path, (digest, body) in files.items():
         previous = current.get(path)
+        if previous is not None and previous["sha256"] == digest:
+            versions[path] = (previous["version_id"], body)
+            continue
         matches = old_hashes[digest]
+        # Retry possible renames once the tree can be scanned in full.
+        if previous is None and errors and matches:
+            continue
         if previous is None and not errors and len(matches) == new_hashes[digest] == 1:
             previous = current[matches[0]]
         if previous is None:
@@ -303,6 +318,8 @@ def main():
     ingest = commands.add_parser("ingest")
     ingest.add_argument("vault", type=Path)
     ingest.add_argument("--seed", type=Path, help="Owner-reviewed claims and exact quotations.")
+    sync = commands.add_parser("sync", help="Refresh Markdown in an existing recall database.")
+    sync.add_argument("vault", type=Path)
     export = commands.add_parser("export")
     export.add_argument("archive", type=Path)
     restore = commands.add_parser("restore")
@@ -310,19 +327,21 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        if args.command == "ingest":
+        if args.command in {"ingest", "sync"}:
             root = args.vault.expanduser().resolve()
             if args.db.resolve().is_relative_to(root):
                 raise ValueError("Place the recall database outside the Vault.")
             if args.db.resolve().is_relative_to(Path(__file__).resolve().parent):
                 raise ValueError("Place the recall database outside the repository.")
             vault = Vault(root)
-            with database(args.db) as conn:
-                versions, errors = scan(conn, vault)
-                if args.seed:
+            with database(args.db, require_existing=args.command == "sync") as conn:
+                versions, errors = scan(conn, vault, report_error=log_scan_error)
+                if args.command == "ingest" and args.seed:
                     seed = markdown_json(args.seed)
                     add_seed(conn, seed, versions)
             print(json.dumps({"scanned_notes": len(versions), "scan_errors": errors}))
+            if errors:
+                parser.exit(1)
         elif args.command == "export":
             with database(args.db, read_only=True) as conn, args.archive.open("x", encoding="utf-8") as output:
                 export_rows(conn, output)
@@ -331,6 +350,14 @@ def main():
                 restore_rows(conn, archive)
     except (OSError, sqlite3.Error, VaultError, ValueError, TypeError, KeyError) as error:
         parser.exit(1, f"{error}\n")
+
+
+def log_scan_error(path, error):
+    # Filesystem failures need only strerror; never log note contents.
+    message = error.strerror if isinstance(error, OSError) else (
+        "Invalid Unicode in path." if isinstance(error, UnicodeError) else str(error)
+    )
+    print(json.dumps({"path": path, "exception": type(error).__name__, "message": message}), file=sys.stderr)
 
 
 if __name__ == "__main__":

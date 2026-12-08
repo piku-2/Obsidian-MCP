@@ -282,7 +282,7 @@ systemctl --user enable --now obsidian-memory-backup.timer
 systemctl --user list-timers obsidian-memory-backup.timer
 ~~~
 
-タイマーは JST 毎日 03:30 です。ログアウト中も動かす場合は sudo loginctl enable-linger "$(id -un)" を設定します。systemd のサービスは ~/obsidian-mcp を指定しています。別の場所にチェックアウトした場合はサービスの WorkingDirectory を変更してください。実行結果は journalctl --user -u obsidian-memory-backup.service で確認できます。
+タイマーは JST 毎日 03:30 です。ログアウト中も動かす場合は sudo loginctl enable-linger "$(id -un)" を設定します。systemd のサービスは /opt/obsidian-mcp を指定しています。別の場所にチェックアウトした場合はサービスの WorkingDirectory を変更してください。実行結果は journalctl --user -u obsidian-memory-backup.service で確認できます。
 
 ### アーカイブからの復旧
 
@@ -326,4 +326,46 @@ uv run --no-project --with-requirements requirements.txt python recall_store.py 
   --db /path/to/preview.sqlite export /path/to/recall.jsonl
 uv run --no-project --with-requirements requirements.txt python recall_store.py \
   --db /path/to/restored.sqlite restore /path/to/recall.jsonl
+```
+
+### 本番の Markdown 同期
+
+`obsidian-recall-sync.timer` が4分ごとに稼働中の Compose の `mcp` で同期します。MCP と同じ Vault、UID、ロックを使い、`/oauth/recall.sqlite` に原文の変更だけを反映します。既存の構造化記憶を追加・更新する処理は `ingest --seed` です。
+
+```sh
+install -m 0644 systemd/obsidian-recall-sync.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now obsidian-recall-sync.timer
+systemctl --user start obsidian-recall-sync.service
+systemctl --user list-timers obsidian-recall-sync.timer obsidian-memory-backup.timer
+journalctl --user -u obsidian-recall-sync.service -n 30 --no-pager
+```
+
+systemd は同じサービスの重複起動を抑止し、停止中に逃した実行をタイマー復帰時に補います。SQLite の書き込みトランザクションが手動取り込みとの並行更新も直列化します。異常終了した場合は次の4分枠で再試行します。サービスのログには `scanned_notes` と `scan_errors` が出ます。失敗行には相対パス、例外の型、理由が出ます。ログには個人ノートのファイル名が含まれます。
+
+リンク、特殊ファイル、内部管理パスを走査対象から除外します。UTF-8、1 MiB 以下の Markdown を取り込みます。読み取りエラーや走査中の変更を検出した場合は、正常に読めた更新を保存し、見つからなかったパスの削除判定を次回に延期します。LiveSync は MCP のロックを共有しないため、走査中の変更はファイルとディレクトリの状態で検出します。
+
+同一内容の移動先を一意に識別できると、移動前の原文 ID を引き継ぎます。移動と内容変更が同じ走査間隔に起きた場合や同一内容の移動先が複数ある場合は、新しい出典として登録されることがあります。原文検索は現在のパスと版を使い、構造化記憶の引用は登録時の版を参照し続けます。
+
+### SQLite のバックアップと復旧
+
+日次バックアップでは Vault のアーカイブ作成後に SQLite のオンラインバックアップ API を使い、同じバックアップ先へ権限 `0600` の `recall-*.sqlite` を保存します。SQLite の整合性と外部キーを検査してから確定ファイル名へリネームします。最新の作成に成功した後、30日より古い SQLite スナップショットを整理します。稼働 DB は `DELETE` ジャーナルモードを使います。オンラインバックアップ API は WAL を使う DB のコミット済み変更も取得できます。
+
+障害時は `systemctl --user start obsidian-recall-sync.service` で再試行できます。DB を復旧する場合は、スナップショットを空の検証ディレクトリにコピーし、次のコマンドで `integrity_check` が `ok`、`foreign_key_check` の結果が空であることと、構造化記憶の件数を確認します。
+
+```sh
+sqlite3 -readonly /path/to/verified-copy.sqlite \
+  'PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT count(*) FROM claims;'
+```
+
+本番復旧では、タイマーと同期サービスを止めてから `docker compose stop mcp` で接続を閉じます。バックアップサービスの実行中は完了を待ちます。現在の DB と、存在する場合は同名の `-journal`、`-wal`、`-shm` をまとめて Vault 外の保全先に退避します。検証済みのコピーを MCP と同じ UID/GID、モード `0600` で `/opt/obsidian-mcp-state/recall.sqlite` に配置します。 `docker compose up -d --no-deps mcp`、手動同期、タイマー起動の順に行い、ログと `recall` を確認します。スナップショット以後に作成された構造化記憶や原文の中間版は退避した DB から確認できます。
+
+DB のサイズ、原文の版数、使用ページと空きページは以下で確認できます。原文の履歴は DB 内に保持します。
+
+```sh
+du -h /opt/obsidian-mcp-state/recall.sqlite
+sqlite3 -readonly /opt/obsidian-mcp-state/recall.sqlite \
+  'PRAGMA page_count; PRAGMA page_size; PRAGMA freelist_count;
+   SELECT count(*) AS versions, sum(length(body)) AS markdown_bytes FROM source_versions;
+   SELECT count(*) AS claims FROM claims;'
 ```

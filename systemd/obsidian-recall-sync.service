@@ -1,0 +1,8 @@
+[Unit]
+Description=Synchronize Obsidian Markdown to recall SQLite
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/obsidian-mcp
+ExecStart=/usr/bin/docker compose exec -T mcp python recall_store.py --db /oauth/recall.sqlite sync /vault
