@@ -9,6 +9,8 @@
 !recall.py
 !recall_store.py
 !recall_schema.sql
+!index.py
 !tests/
 !tests/test_memory.py
 !tests/test_recall.py
+!tests/test_index.py

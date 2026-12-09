@@ -56,7 +56,7 @@ class OwnerTokenVerifier(GitHubTokenVerifier):
         return None
 
 
-def make_tools(vault, auth=None, *, vault_name=None, recall_db=None, embedding_model=None):
+def make_tools(vault, auth=None, *, vault_name=None, recall_db=None, embedding_model=None, index_path=None):
     vault_name = vault_name or os.environ.get("OBSIDIAN_VAULT_NAME", "memory")
     mcp = FastMCP(
         "Obsidian Memory",
@@ -86,7 +86,9 @@ def make_tools(vault, auth=None, *, vault_name=None, recall_db=None, embedding_m
               max_chars: int | None = None) -> dict:
         """Read a note by path. Use metadata_only for revision and protection status without text.
 
-        With recall configured, version:<version_id> reads archived Markdown and
+        With recall configured, version:<version_id> reads archived Markdown,
+        version:<version_id>:<start>:<end> reads an exact archived UTF-8 byte range
+        (zero-based, end exclusive), and
         evidence:<evidence_id> reads a verified passage from its archived version.
         Set offset (zero-based character index) or max_chars (1–4000) for a text range.
         Use the returned next_offset to continue. With no options, returns the full note.
@@ -118,7 +120,8 @@ def make_tools(vault, auth=None, *, vault_name=None, recall_db=None, embedding_m
             as_of is the date of the state. known_on limits evidence to what was
             known by that date. The search period includes period_from and excludes
             period_to. Use fetch with version:<version_id> or evidence:<evidence_id>
-            for the archived text.
+            for the archived text. Raw passages carry start_byte and end_byte for
+            fetching the full passage with version:<version_id>:<start>:<end>.
             """
             try:
                 return recall_memory(recall_db, vault_name, query, mode, as_of, known_on,
@@ -126,6 +129,35 @@ def make_tools(vault, auth=None, *, vault_name=None, recall_db=None, embedding_m
                                      embedding_model=embedding_model)
             except VaultError as error:
                 raise ToolError(str(error)) from None
+
+    if index_path:
+        @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
+        def index(query: str | None = None, collection: str | None = None, limit: int = 50) -> dict:
+            """Read the vault index summary or filter notes by text and collection path."""
+            if not 1 <= limit <= 200:
+                raise ToolError("Provide a limit from 1 to 200.")
+            try:
+                catalog = json.loads(Path(index_path).expanduser().read_text(encoding="utf-8"))
+                if catalog["schema_version"] != 1:
+                    raise ValueError("Unsupported index version.")
+                if query is None and collection is None:
+                    return {key: catalog[key] for key in (
+                        "generated_at", "collections", "totals", "dangling_links", "stale_routes",
+                    )}
+                prefix = collection.rstrip("/") + "/" if collection else ""
+                keyword = query.casefold() if query else ""
+                notes = []
+                for note in catalog["notes"]:
+                    path, title, headings = note["path"], note["title"], note["headings"]
+                    if path.startswith(prefix) and any(
+                        keyword in value.casefold() for value in (path, title, *headings)
+                    ):
+                        if len(notes) == limit:
+                            return {"notes": notes, "truncated": True}
+                        notes.append({"path": path, "title": title, "headings": headings})
+                return {"notes": notes, "truncated": False}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                raise ToolError("Vault index is unavailable.") from None
 
     @mcp.tool(annotations={"destructiveHint": True, "openWorldHint": False})
     def write_note(path: str, text: str, expected_revision: str | None = None) -> dict:
@@ -153,6 +185,10 @@ def make_tools(vault, auth=None, *, vault_name=None, recall_db=None, embedding_m
         return run(vault.restore, trash_id)
 
     return mcp
+
+
+def configured_index_path(recall_db):
+    return os.environ.get("MCP_INDEX_PATH") or (str(Path(recall_db).with_name("index.json")) if recall_db else None)
 
 
 def build_app():
@@ -195,8 +231,9 @@ def build_app():
         enable_cimd=False,
     )
     vault = Vault(Path(os.environ.get("VAULT_PATH", "/vault")))
+    recall_db = os.environ.get("MCP_RECALL_DB")
     app = make_tools(
-        vault, auth, recall_db=os.environ.get("MCP_RECALL_DB"),
+        vault, auth, recall_db=recall_db, index_path=configured_index_path(recall_db),
         embedding_model=os.environ.get("MCP_RECALL_EMBEDDING_MODEL"),
     ).http_app(path="/mcp", stateless_http=True, json_response=True)
     return TrustedHostMiddleware(app, allowed_hosts=[url.hostname])
@@ -216,8 +253,9 @@ def main():
         except (VaultError, OSError) as error:
             parser.error(str(error))
         vault_name = os.environ.get("OBSIDIAN_VAULT_NAME") or vault.root.name
+        recall_db = os.environ.get("MCP_RECALL_DB")
         make_tools(
-            vault, vault_name=vault_name, recall_db=os.environ.get("MCP_RECALL_DB"),
+            vault, vault_name=vault_name, recall_db=recall_db, index_path=configured_index_path(recall_db),
             embedding_model=os.environ.get("MCP_RECALL_EMBEDDING_MODEL"),
         ).run(transport="stdio")
         return

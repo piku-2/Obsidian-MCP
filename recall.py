@@ -52,6 +52,7 @@ def notes_url(vault_name, path):
 
 def archived_text(conn, lookup, vault_name, metadata_only, offset, max_chars):
     kind, key = lookup.split(":", 1)
+    bounds = None
     if kind == "evidence":
         item = conn.execute("""
             SELECT version_id, start_byte, end_byte FROM evidence WHERE evidence_id = ?
@@ -62,6 +63,12 @@ def archived_text(conn, lookup, vault_name, metadata_only, offset, max_chars):
     else:
         item = None
         version_id = key
+        if kind == "version" and ":" in key:
+            try:
+                version_id, start, end = key.split(":")
+                bounds = int(start), int(end)
+            except ValueError:
+                raise VaultError("Use a version identifier followed by two integer byte offsets.") from None
     version = conn.execute("""
         SELECT v.*, (SELECT path FROM source_observations AS o WHERE o.version_id = v.version_id
                       ORDER BY observed_at, rowid LIMIT 1) AS path
@@ -77,8 +84,18 @@ def archived_text(conn, lookup, vault_name, metadata_only, offset, max_chars):
         result["url"] = notes_url(vault_name, version["path"])
     if item:
         result.update(dict(item), evidence_id=key)
+    raw = version["body"]
+    if bounds is not None:
+        start, end = bounds
+        if not 0 <= start < end <= len(raw):
+            raise VaultError("Byte range is outside the archived note or empty.")
+        try:
+            raw[:start].decode("utf-8")
+            raw[:end].decode("utf-8")
+        except UnicodeDecodeError:
+            raise VaultError("Byte offsets must be on UTF-8 character boundaries.") from None
+        raw = raw[start:end]
     if not metadata_only:
-        raw = version["body"]
         if item:
             raw = raw[item["start_byte"]:item["end_byte"]]
         content = raw.decode("utf-8")
@@ -236,7 +253,8 @@ def raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from
         SELECT o.path, o.version_id, v.body FROM ({LATEST}) AS o
           JOIN source_versions AS v USING (version_id) ORDER BY o.path
     """):
-        content = row["body"].decode("utf-8")
+        body = row["body"]
+        content = body.decode("utf-8")
         path_scope = normalize(row["path"])
         headings = {}
         heading_date = None
@@ -285,9 +303,14 @@ def raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from
                         or (period_from and (not day or day < period_from))
                         or (period_to and (not day or day >= period_to))):
                     continue
-                item = {"asserted_on": day, "evidence": [{
+                evidence = {
                     "version_id": row["version_id"], "path": row["path"], "quote": quote, "evidence_on": day,
-                }]}
+                }
+                excerpt = quote.encode("utf-8")
+                start = body.find(excerpt)
+                if start != -1:
+                    evidence.update(start_byte=start, end_byte=start + len(excerpt))
+                item = {"asserted_on": day, "evidence": [evidence]}
                 if status:
                     item["recorded_status"] = status
                 matches.append(item)

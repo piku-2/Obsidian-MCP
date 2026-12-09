@@ -6,12 +6,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
 from backup import backup_recall
-from recall import recall
+from recall import archived_text, recall
 from recall_store import add_seed, database, export_rows, restore_rows, scan
 from server import make_tools
-from vault import Vault
+from vault import Vault, VaultError
 
 
 class RecallTests(unittest.IsolatedAsyncioTestCase):
@@ -284,3 +285,38 @@ class RecallTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(archived.structured_content["text"].encode(), self.note.read_bytes())
             excerpt = await client.call_tool("fetch", {"id": "evidence:" + proof["evidence_id"]})
             self.assertEqual(excerpt.structured_content["text"], proof["quote"])
+
+    async def test_raw_match_fetches_exact_archived_byte_range(self):
+        quote = "Beaconの応答を確認。"
+        prefix = "別の記録。\r\n  "
+        body = (prefix + quote + "\r\n" + quote).encode()
+        self.note.write_bytes(body)
+        self.ingest()
+        async with Client(make_tools(self.vault, recall_db=self.db)) as client:
+            recalled = await client.call_tool("recall", {"query": "Beacon", "mode": "history"})
+            proof = recalled.data["items"][0]["evidence"][0]
+            start, end = proof["start_byte"], proof["end_byte"]
+            self.assertEqual((start, end), (len(prefix.encode()), len((prefix + quote).encode())))
+            version = "version:" + proof["version_id"]
+            lookup = f"{version}:{start}:{end}"
+            whole = await client.call_tool("fetch", {"id": version})
+            self.assertEqual(whole.data["text"].encode(), body)
+            result = await client.call_tool("fetch", {"id": lookup})
+            self.assertEqual(result.data["text"], proof["quote"])
+            self.assertEqual(result.data["text"].encode(), body[start:end])
+            metadata = await client.call_tool("fetch", {"id": lookup, "metadata_only": True})
+            self.assertEqual(metadata.data, {key: value for key, value in result.data.items() if key != "text"})
+            for key in ("version_id", "path", "revision", "recorded_at", "url"):
+                self.assertEqual(metadata.data[key], whole.data[key])
+            page = await client.call_tool("fetch", {"id": lookup, "offset": 6, "max_chars": 2})
+            self.assertEqual((page.data["text"], page.data["next_offset"]), ("の応", 8))
+            with self.assertRaisesRegex(ToolError, "UTF-8 character boundaries"):
+                await client.call_tool("fetch", {"id": f"{version}:1:{end}"})
+
+    def test_invalid_archived_byte_ranges(self):
+        self.ingest()
+        with database(self.db, read_only=True) as conn:
+            version_id = conn.execute("SELECT version_id FROM source_versions").fetchone()[0]
+            for bounds in ("-1:6", "3:3", "6:3", "0:9999", "1:3", "0:2", "0:x", "0", "0:3:6"):
+                with self.subTest(bounds=bounds), self.assertRaises(VaultError):
+                    archived_text(conn, f"version:{version_id}:{bounds}", "recall-test", False, None, None)

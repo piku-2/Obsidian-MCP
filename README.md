@@ -315,7 +315,7 @@ MCP_RECALL_DB=/path/to/preview.sqlite \
 
 Hermesにはこのstdioコマンドを検証用の別名で登録できます。HTTPで試す場合は、別のHTTPS接続先とその接続先用のOAuth設定で検証インスタンスを起動し、ChatGPTに検証用として追加します。コンテナではSQLiteを読み取り専用でマウントし、コンテナ側のパスを `MCP_RECALL_DB` に設定します。
 
-`recall` で現在の記録、履歴、引用を検索できます。過去の状態を調べるときは `as_of`、その時点までに知られていた根拠を調べるときは `known_on` を指定します。日付形式は `YYYY-MM-DD` です。検索文の月日から年が一意に決まる場合は `resolved_date` を返し、複数年に候補がある場合は `candidate_dates` を添えて `ambiguous` を返します。現在の状態を裏付ける構造化記録が見つからない場合は、話題・状態・日付が分かる原文を探します。根拠の全文は `fetch` の `version:<version_id>` または `evidence:<evidence_id>` で取得できます。
+`recall` で現在の記録、履歴、引用を検索できます。過去の状態を調べるときは `as_of`、その時点までに知られていた根拠を調べるときは `known_on` を指定します。日付形式は `YYYY-MM-DD` です。検索文の月日から年が一意に決まる場合は `resolved_date` を返し、複数年に候補がある場合は `candidate_dates` を添えて `ambiguous` を返します。現在の状態を裏付ける構造化記録が見つからない場合は、話題・状態・日付が分かる原文を探します。根拠の全文は `fetch` の `version:<version_id>` または `evidence:<evidence_id>` で取得できます。構造化記録の根拠は `start_byte`／`end_byte` を保持し、原文一致（`raw_matches`）の evidence にも同じ区間が付きます。アーカイブの正確なバイト区間は `fetch` の `version:<version_id>:<start>:<end>` で取得でき、`max_excerpt_chars` で抜粋が切られていても同じ箇所へ再到達できます。
 
 別名、検索語、登録済みの項目で候補を絞り込みます。言い換えの検索を有効にするには、実行環境に `sentence-transformers` を用意し、端末上に保存済みの多言語モデルのディレクトリを `MCP_RECALL_EMBEDDING_MODEL` に指定します。
 
@@ -330,7 +330,7 @@ uv run --no-project --with-requirements requirements.txt python recall_store.py 
 
 ### 本番の Markdown 同期
 
-`obsidian-recall-sync.timer` が4分ごとに稼働中の Compose の `mcp` で同期します。MCP と同じ Vault、UID、ロックを使い、`/oauth/recall.sqlite` に原文の変更だけを反映します。既存の構造化記憶を追加・更新する処理は `ingest --seed` です。
+`obsidian-recall-sync.timer` が4分ごとに稼働中の Compose の `mcp` で同期します。MCP と同じ Vault、UID、ロックを使い、`/oauth/recall.sqlite` に原文の変更だけを反映し、同じディレクトリの `index.json` に Vault の索引を生成します。既存の構造化記憶を追加・更新する処理は `ingest --seed` です。
 
 ```sh
 install -m 0644 systemd/obsidian-recall-sync.{service,timer} ~/.config/systemd/user/
@@ -369,3 +369,13 @@ sqlite3 -readonly /opt/obsidian-mcp-state/recall.sqlite \
    SELECT count(*) AS versions, sum(length(body)) AS markdown_bytes FROM source_versions;
    SELECT count(*) AS claims FROM claims;'
 ```
+
+## 生成索引 `index`
+
+`recall` とは別に、Vault の構造を低コストで確認するための索引を生成します。`index.py` が Markdown を走査し、コレクション、各ノートの `path`・`title`・`headings`・`links`、解決できない wikilink（`dangling_links`）、`MEMORY.md` のルートのうち実在しない参照（`stale_routes`）を JSON にまとめます。DB と同じディレクトリへ `index.json` を原子的に書き出し、`obsidian-recall-sync.timer` の同期時に併せて更新します。
+
+```sh
+uv run --no-project --with-requirements requirements.txt python index.py build /path/to/vault --out /path/to/index.json
+```
+
+MCPサーバーは、`MCP_INDEX_PATH`、または `MCP_RECALL_DB` と同じディレクトリの `index.json` を読む読み取り専用ツール `index(query, collection, limit)` を公開します。無指定なら `generated_at`・`collections`・`totals`・`dangling_links`・`stale_routes` を返し、`query` は `path`・`title`・`headings` の部分一致、`collection` はパスの前方一致で絞り込みます。コードブロックとインラインコード内の `[[...]]` はリンクとして扱わず、表のセルで `\|` とエスケープされた目標の末尾の `\` は除去します。

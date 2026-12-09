@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import uuid
 
+from index import write_index
 from vault import Vault, VaultError, revision
 
 SCHEMA_VERSION = 1
@@ -329,17 +330,31 @@ def main():
     try:
         if args.command in {"ingest", "sync"}:
             root = args.vault.expanduser().resolve()
-            if args.db.resolve().is_relative_to(root):
+            db = args.db.expanduser()
+            db_target = db.resolve()
+            if db_target.is_relative_to(root):
                 raise ValueError("Place the recall database outside the Vault.")
-            if args.db.resolve().is_relative_to(Path(__file__).resolve().parent):
+            repository = Path(__file__).resolve().parent
+            if db_target.is_relative_to(repository):
                 raise ValueError("Place the recall database outside the repository.")
+            index_path = db.parent.resolve() / "index.json"
+            if db.name == index_path.name or index_path == db_target:
+                raise ValueError("The recall database cannot occupy the vault index path.")
+            if index_path.is_relative_to(root) or index_path.is_relative_to(repository):
+                raise ValueError("Place the vault index outside the Vault and repository.")
+            if args.command == "ingest" and args.seed and args.seed.resolve() == index_path:
+                raise ValueError("The recall seed cannot occupy the vault index path.")
             vault = Vault(root)
-            with database(args.db, require_existing=args.command == "sync") as conn:
+            with database(db, require_existing=args.command == "sync") as conn:
                 versions, errors = scan(conn, vault, report_error=log_scan_error)
                 if args.command == "ingest" and args.seed:
                     seed = markdown_json(args.seed)
                     add_seed(conn, seed, versions)
             print(json.dumps({"scanned_notes": len(versions), "scan_errors": errors}))
+            try:
+                write_index(root, index_path)
+            except (OSError, VaultError, UnicodeError):
+                parser.exit(1, "Unable to write the vault index.\n")
             if errors:
                 parser.exit(1)
         elif args.command == "export":
