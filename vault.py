@@ -16,6 +16,9 @@ import yaml
 INTERNAL = ".memory-mcp"
 RESERVED = {INTERNAL, ".git", ".trash"}
 MAX_BYTES = 1024 * 1024
+# Scan policy is server code, not a vault setting. Direct reads by path stay allowed.
+SCAN_EXCLUDED_FILES = {"AI/Muse/PROACTIVE_PREFERENCES.md", "AI/Muse/HEARTBEAT.md"}
+SCAN_EXCLUDED_TREES = ("AI/Skills", "AI/skill-backups", "AI/Muse/dreams")
 LOCAL_LOCK = threading.RLock()
 FRONTMATTER = re.compile(r"\A(?:\ufeff)?---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.M | re.S)
 OPENING = re.compile(r"\A(?:\ufeff)?---[ \t]*(?:\r?\n|\Z)")
@@ -23,6 +26,20 @@ OPENING = re.compile(r"\A(?:\ufeff)?---[ \t]*(?:\r?\n|\Z)")
 
 class VaultError(Exception):
     pass
+
+
+def scan_excluded(path):
+    """Vault-relative POSIX path omitted from search, index, and recall scans.
+
+    Daily logs are only AI/Muse/memory/20*.md. Notes under people/ and groups/
+    stay in the scan.
+    """
+    if path in SCAN_EXCLUDED_FILES:
+        return True
+    if any(path == tree or path.startswith(tree + "/") for tree in SCAN_EXCLUDED_TREES):
+        return True
+    parent, _, name = path.rpartition("/")
+    return parent == "AI/Muse/memory" and name.startswith("20") and name.lower().endswith(".md")
 
 
 def excluded_type(info):
@@ -285,6 +302,7 @@ class Vault:
                 name for name in dirs
                 if name.casefold() not in RESERVED
                 and not name.casefold().startswith(".memory-mcp-")
+                and not scan_excluded((Path(folder) / name).relative_to(self.root).as_posix())
                 and record_directory(Path(folder) / name)
             )
             for name in sorted(names):
@@ -292,6 +310,8 @@ class Vault:
                     continue
                 node = Path(folder) / name
                 path = node.relative_to(self.root).as_posix()
+                if scan_excluded(path):
+                    continue
                 try:
                     info = node.lstat()
                     if excluded_type(info) or name.casefold().startswith(".memory-mcp-"):
@@ -314,6 +334,46 @@ class Vault:
                     raise VaultError("Directory changed during scan.")
             except (VaultError, OSError) as error:
                 on_error(path, error)
+
+    def excluded_markdown(self):
+        """Regular Markdown paths omitted from scans. Bodies are not read.
+
+        Index uses these only as link destinations, so an existing excluded note
+        is not reported as a broken link and still does not appear as a note.
+        """
+        found = []
+
+        def walk_error(_error):
+            return None
+
+        for folder, dirs, names in os.walk(self.root, followlinks=False, onerror=walk_error):
+            kept = []
+            for name in dirs:
+                if name.casefold() in RESERVED or name.casefold().startswith(".memory-mcp-"):
+                    continue
+                node = Path(folder) / name
+                try:
+                    info = node.lstat()
+                except OSError:
+                    continue
+                if excluded_type(info) or not stat.S_ISDIR(info.st_mode):
+                    continue
+                kept.append(name)
+            dirs[:] = sorted(kept)
+            for name in names:
+                if not name.lower().endswith(".md") or name.casefold().startswith(".memory-mcp-"):
+                    continue
+                node = Path(folder) / name
+                path = node.relative_to(self.root).as_posix()
+                if not scan_excluded(path):
+                    continue
+                try:
+                    info = node.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and not excluded_type(info):
+                    found.append(path)
+        return found
 
     def move(self, path, destination, expected_revision):
         with self.lock():

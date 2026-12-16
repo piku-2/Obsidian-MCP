@@ -84,6 +84,7 @@ def scan_index(vault):
     notes = []
     links_to_check = {}
     paths = set()
+    unreadable = set()
     memory = None
     collections = Counter()
 
@@ -92,6 +93,7 @@ def scan_index(vault):
         try:
             if checked_type(vault.path(path)) == "file":
                 paths.add(path)
+                unreadable.add(path)
         except (VaultError, OSError, UnicodeError):
             pass
 
@@ -123,6 +125,8 @@ def scan_index(vault):
                     links_to_check.setdefault(path, set()).add(target)
         notes.append({"path": path, "title": title or Path(path).stem,
                       "headings": headings, "links": sorted(links), "bytes": len(data)})
+    for path in vault.excluded_markdown():
+        paths.add(path)
 
     try:
         children = list(vault.root.iterdir())
@@ -141,7 +145,10 @@ def scan_index(vault):
     for path, targets in sorted(links_to_check.items()):
         for target in sorted(targets):
             key = link_key(target)
-            if key not in link_paths and posixpath.basename(key) not in basenames:
+            # A target that already contains a path must match that path.
+            # Basename fallback stays only for path-less links such as [[Note]].
+            basename_match = "/" not in target and posixpath.basename(key) in basenames
+            if key not in link_paths and not basename_match:
                 dangling.append({"from": path, "target": target})
     stale = stale_routes(memory, {note_key(path) for path in paths}, collections)
     return {
@@ -150,7 +157,8 @@ def scan_index(vault):
         "notes": sorted(notes, key=lambda note: note["path"]),
         "dangling_links": dangling, "stale_routes": stale,
         "totals": {"notes": len(notes), "collections": len(collections),
-                   "dangling_links": len(dangling), "stale_routes": len(stale or [])},
+                   "dangling_links": len(dangling), "stale_routes": len(stale or []),
+                   "unreadable": len(unreadable)},
     }
 
 

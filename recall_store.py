@@ -13,7 +13,7 @@ import sys
 import uuid
 
 from index import write_index
-from vault import Vault, VaultError, revision
+from vault import Vault, VaultError, revision, scan_excluded
 
 SCHEMA_VERSION = 1
 SCHEMA = Path(__file__).with_name("recall_schema.sql")
@@ -147,9 +147,11 @@ def scan(conn, vault, *, report_error=None):
         if previous is None or previous["path"] != path or previous["version_id"] != version_id:
             observe(conn, source_id, version_id, path, now)
         versions[path] = (version_id, body)
-    if not errors:
-        for path in sorted(missing):
-            observe(conn, current[path]["source_id"], None, path, now)
+    # A partial scan must not treat unseen notes as deleted. Excluded notes are
+    # omitted on purpose, so drop them even when some other note could not be read.
+    absent = missing if not errors else {path for path in missing if scan_excluded(path)}
+    for path in sorted(absent):
+        observe(conn, current[path]["source_id"], None, path, now)
     return versions, len(errors)
 
 

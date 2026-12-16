@@ -313,6 +313,50 @@ class RecallTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ToolError, "UTF-8 character boundaries"):
                 await client.call_tool("fetch", {"id": f"{version}:1:{end}"})
 
+    def test_model_memory_citations_are_marked_and_excluded_notes_are_not_scanned(self):
+        people = self.root / "AI/Muse/memory/people"
+        groups = self.root / "AI/Muse/memory/groups"
+        people.mkdir(parents=True)
+        groups.mkdir(parents=True)
+        (people / "ada.md").write_text("peoplemarkerを記録。\n", encoding="utf-8")
+        (groups / "team.md").write_text("groupmarkerを記録。\n", encoding="utf-8")
+        (self.root / "AI/Muse/memory/2026-12-15.md").write_text("dailymarkerを記録。\n", encoding="utf-8")
+        (self.root / "AI/Skills").mkdir(parents=True)
+        (self.root / "AI/Skills/tool.md").write_text("skillmarkerを記録。\n", encoding="utf-8")
+        self.note.write_text("plainmarkerを記録。\n", encoding="utf-8")
+        self.ingest()
+        people_hit = self.query("peoplemarker", mode="history")
+        self.assertEqual(people_hit["result"], "ok")
+        evidence = people_hit["items"][0]["evidence"][0]
+        self.assertEqual(evidence["path"], "AI/Muse/memory/people/ada.md")
+        self.assertEqual(evidence["source_type"], "model_generated")
+        self.assertEqual(evidence["source_note"], "モデル生成。本人の申告ではない。")
+        group_hit = self.query("groupmarker", mode="history")
+        self.assertEqual(group_hit["items"][0]["evidence"][0]["source_type"], "model_generated")
+        plain = self.query("plainmarker", mode="history")
+        self.assertEqual(plain["result"], "ok")
+        self.assertNotIn("source_type", plain["items"][0]["evidence"][0])
+        self.assertEqual(self.query("dailymarker", mode="history")["result"], "no_evidence")
+        self.assertEqual(self.query("skillmarker", mode="history")["result"], "no_evidence")
+
+    def test_excluded_notes_drop_out_even_when_another_note_is_unreadable(self):
+        daily = self.root / "AI" / "Muse" / "memory" / "2026-12-15.md"
+        daily.parent.mkdir(parents=True)
+        daily.write_text("dailymarkerを記録。\n", encoding="utf-8")
+        with patch("vault.scan_excluded", return_value=False):
+            self.ingest()
+        self.assertEqual(self.query("dailymarker", mode="history")["result"], "ok")
+        (self.root / "Damaged.md").write_bytes(b"\xff")
+        self.note.unlink()
+        self.assertEqual(self.ingest(), 1)
+        self.assertEqual(self.query("dailymarker", mode="history")["result"], "no_evidence")
+        with database(self.db, read_only=True) as conn:
+            rows = [tuple(row) for row in conn.execute(
+                "SELECT path, state FROM source_observations ORDER BY observed_at, rowid"
+            )]
+        self.assertIn(("AI/Muse/memory/2026-12-15.md", "missing"), rows)
+        self.assertNotIn(("Model.md", "missing"), rows)
+
     def test_invalid_archived_byte_ranges(self):
         self.ingest()
         with database(self.db, read_only=True) as conn:

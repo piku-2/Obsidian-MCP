@@ -52,9 +52,14 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
             "links": ["Archive/Profile.md", "Damaged", "Missing", "Profile", "https://example.org", "photo.png"],
             "bytes": len(self.career),
         })
-        self.assertEqual(result["dangling_links"], [{"from": "Profile/Career.md", "target": "Missing"}])
+        self.assertEqual(result["dangling_links"], [
+            {"from": "Profile/Career.md", "target": "Archive/Profile.md"},
+            {"from": "Profile/Career.md", "target": "Missing"},
+        ])
         self.assertEqual(result["stale_routes"], [{"source": "Gone/"}, {"source": "Profile/OLD.md"}])
-        self.assertEqual(result["totals"], {"notes": 3, "collections": 2, "dangling_links": 1, "stale_routes": 2})
+        self.assertEqual(result["totals"], {
+            "notes": 3, "collections": 2, "dangling_links": 2, "stale_routes": 2, "unreadable": 1,
+        })
 
     def test_table_wikilink_with_escaped_pipe(self):
         (self.root / "Profile" / "Deep.md").write_text("# Deep\n", encoding="utf-8")
@@ -73,14 +78,14 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
             "`[[Inline example]]` and `` `[[Double backtick example]]` ``\n"
             "~~~\n## Fenced heading\n[[Tilde example]]\n~~~\n"
             "```\n[[Plain fenced example]]\n```\n"
-            "## Bio\n[[Archive/Profile.md#Bio|here]]\n",
+            "## Bio\n[[Profile/Archive/Profile.md#Bio|here]]\n",
             encoding="utf-8",
         )
         result = build_index(self.root)
         career = next(note for note in result["notes"] if note["path"] == "Profile/Career.md")
         self.assertEqual(career["title"], "Career")
         self.assertEqual(career["headings"], ["Career", "Bio"])
-        self.assertEqual(career["links"], ["Archive/Profile.md"])
+        self.assertEqual(career["links"], ["Profile/Archive/Profile.md"])
         self.assertEqual(result["dangling_links"], [])
 
     def test_malformed_routes_and_atomic_write(self):
@@ -132,3 +137,71 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
             self.out.unlink()
             with self.assertRaisesRegex(ToolError, "Vault index is unavailable."):
                 await client.call_tool("index", {})
+
+    def test_path_links_do_not_match_by_basename_only(self):
+        (self.root / "Notes").mkdir()
+        (self.root / "Notes" / "Same.md").write_text("# Same\n", encoding="utf-8")
+        (self.root / "Elsewhere.md").write_text(
+            "[[Same]] [[Notes/Same.md]] [[Other/Same.md]]\n", encoding="utf-8",
+        )
+        result = build_index(self.root)
+        dangling = [item["target"] for item in result["dangling_links"] if item["from"] == "Elsewhere.md"]
+        self.assertEqual(dangling, ["Other/Same.md"])
+
+    def test_unreadable_notes_are_counted_and_not_indexed(self):
+        (self.root / "Huge.md").write_bytes(b"a" * (1024 * 1024 + 1))
+        result = build_index(self.root)
+        self.assertEqual(result["totals"]["unreadable"], 2)
+        self.assertNotIn("Huge.md", [note["path"] for note in result["notes"]])
+        self.assertNotIn("Damaged.md", [note["path"] for note in result["notes"]])
+        self.assertFalse(any(item["target"] == "Huge" for item in result["dangling_links"]))
+
+    def test_scan_exclusions_skip_search_and_index_but_not_fetch(self):
+        files = {
+            "AI/Skills/tool.md": "skillmarker unique",
+            "AI/skill-backups/old.md": "backupmarker unique",
+            "AI/Muse/memory/2026-12-15.md": "dailymarker unique",
+            "AI/Muse/memory/20notes.md": "prefixmarker unique",
+            "AI/Muse/dreams/night.md": "dreammarker unique",
+            "AI/Muse/PROACTIVE_PREFERENCES.md": "prefmarker unique",
+            "AI/Muse/HEARTBEAT.md": "beatmarker unique",
+            "AI/Muse/memory/people/ada.md": "peoplemarker unique",
+            "AI/Muse/memory/groups/team.md": "groupmarker unique",
+            "AI/Muse/memory/people/2026-12-15.md": "nesteddatemarker unique",
+            "AI/Muse/memory/not-a-daily.md": "keptmarker unique",
+            "AI/Muse/MEMORY.md": "musememorymarker unique",
+            "Visible.md": "[[AI/Muse/HEARTBEAT]] [[HEARTBEAT]] [[AI/Skills/tool]]\n",
+        }
+        for path, text in files.items():
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        vault = Vault(self.root)
+        for token in ("skillmarker", "backupmarker", "dailymarker", "prefixmarker",
+                      "dreammarker", "prefmarker", "beatmarker"):
+            self.assertEqual(vault.search(token)["results"], [])
+        for token, path in (
+            ("peoplemarker", "AI/Muse/memory/people/ada.md"),
+            ("groupmarker", "AI/Muse/memory/groups/team.md"),
+            ("nesteddatemarker", "AI/Muse/memory/people/2026-12-15.md"),
+            ("keptmarker", "AI/Muse/memory/not-a-daily.md"),
+            ("musememorymarker", "AI/Muse/MEMORY.md"),
+        ):
+            self.assertEqual([item["id"] for item in vault.search(token)["results"]], [path])
+        self.assertEqual(vault.read("AI/Muse/HEARTBEAT.md")["text"], "beatmarker unique")
+        self.assertEqual(vault.read("AI/Skills/tool.md")["text"], "skillmarker unique")
+        result = build_index(self.root)
+        indexed = {note["path"] for note in result["notes"]}
+        for path in (
+            "AI/Skills/tool.md", "AI/skill-backups/old.md", "AI/Muse/memory/2026-12-15.md",
+            "AI/Muse/memory/20notes.md", "AI/Muse/dreams/night.md",
+            "AI/Muse/PROACTIVE_PREFERENCES.md", "AI/Muse/HEARTBEAT.md",
+        ):
+            self.assertNotIn(path, indexed)
+        for path in (
+            "AI/Muse/memory/people/ada.md", "AI/Muse/memory/groups/team.md",
+            "AI/Muse/memory/people/2026-12-15.md", "AI/Muse/memory/not-a-daily.md",
+            "AI/Muse/MEMORY.md", "Visible.md",
+        ):
+            self.assertIn(path, indexed)
+        self.assertFalse(any(item["from"] == "Visible.md" for item in result["dangling_links"]))

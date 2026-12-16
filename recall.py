@@ -50,6 +50,17 @@ def notes_url(vault_name, path):
     return "obsidian://open?" + urlencode({"vault": vault_name, "file": path})
 
 
+MODEL_GENERATED_PREFIXES = ("AI/Muse/memory/people/", "AI/Muse/memory/groups/")
+
+
+def annotate_generated_memory(evidence):
+    """Mark Muse people/groups citations so they are not read as owner statements."""
+    path = evidence.get("path")
+    if isinstance(path, str) and path.startswith(MODEL_GENERATED_PREFIXES):
+        evidence["source_type"] = "model_generated"
+        evidence["source_note"] = "モデル生成。本人の申告ではない。"
+
+
 def archived_text(conn, lookup, vault_name, metadata_only, offset, max_chars):
     kind, key = lookup.split(":", 1)
     bounds = None
@@ -474,6 +485,7 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
             truncated |= len(quote) != len(evidence["quote"])
             if evidence["path"]:
                 evidence["url"] = notes_url(vault_name, evidence["path"])
+            annotate_generated_memory(evidence)
     result = {"result": "ambiguous" if ambiguity else "ok" if items else "no_evidence",
               "mode_used": mode, "items": items, "truncated": truncated}
     if ambiguity:
