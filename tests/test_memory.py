@@ -90,6 +90,129 @@ class VaultTests(unittest.TestCase):
             self.vault.read("link.md")
         self.assertEqual(self.vault.search("outside")["results"], [])
 
+    def test_unrelated_hard_link_rejected_when_twin_configured(self):
+        outside = self.root.parent / "outside.md"
+        outside.write_text("outside-token", encoding="utf-8")
+        (self.root / "link.md").hardlink_to(outside)
+        twin = self.root.parent / "agents-twin.md"
+        twin.write_text("twin", encoding="utf-8")
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(twin)}):
+            with self.assertRaises(VaultError):
+                self.vault.read("link.md")
+            self.assertEqual(self.vault.search("outside-token")["results"], [])
+
+    def test_agents_hard_link_readable_writable_and_shared(self):
+        twin = self.root.parent / "agents-twin.md"
+        original = "shared-agents-token-LONG"
+        twin.write_text(original, encoding="utf-8")
+        note = self.root / "AGENTS.md"
+        note.hardlink_to(twin)
+        inode = note.lstat().st_ino
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(twin)}):
+            self.assertEqual(self.vault.read("AGENTS.md")["text"], original)
+            found = self.vault.search("shared-agents-token")["results"]
+            self.assertEqual(found[0]["id"], "AGENTS.md")
+            updated = "short"
+            self.vault.write("AGENTS.md", updated, self.vault.read("AGENTS.md")["revision"])
+            self.assertEqual(note.read_text(encoding="utf-8"), updated)
+            self.assertEqual(twin.read_text(encoding="utf-8"), updated)
+            self.assertEqual(note.lstat().st_ino, inode)
+            self.assertEqual(twin.lstat().st_ino, inode)
+            self.assertEqual(note.lstat().st_dev, twin.lstat().st_dev)
+            self.assertEqual(note.lstat().st_nlink, 2)
+            self.vault.append("AGENTS.md", "tail", self.vault.read("AGENTS.md")["revision"])
+            expected = "short\n\ntail"
+            self.assertEqual(note.read_text(encoding="utf-8"), expected)
+            self.assertEqual(twin.read_text(encoding="utf-8"), expected)
+            self.assertEqual(self.vault.read("AGENTS.md")["text"], expected)
+            self.assertEqual(note.lstat().st_ino, inode)
+            self.assertEqual(twin.lstat().st_ino, inode)
+            self.assertEqual(note.lstat().st_nlink, 2)
+
+    def test_plain_agents_note_keeps_replace_write(self):
+        written = self.vault.write("AGENTS.md", "first")
+        note = self.root / "AGENTS.md"
+        inode = note.lstat().st_ino
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(self.root.parent / "missing-twin.md")}):
+            self.vault.write("AGENTS.md", "second", written["revision"])
+        self.assertEqual(note.read_text(encoding="utf-8"), "second")
+        self.assertNotEqual(note.lstat().st_ino, inode)
+        self.assertEqual(note.lstat().st_nlink, 1)
+
+    def test_agents_hard_link_with_third_name_is_rejected(self):
+        twin = self.root.parent / "agents-twin.md"
+        twin.write_text("shared-agents-token", encoding="utf-8")
+        (self.root / "AGENTS.md").hardlink_to(twin)
+        (self.root.parent / "third.md").hardlink_to(twin)
+        self.assertEqual((self.root / "AGENTS.md").lstat().st_nlink, 3)
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(twin)}):
+            with self.assertRaises(VaultError):
+                self.vault.read("AGENTS.md")
+            self.assertEqual(self.vault.search("shared-agents-token")["results"], [])
+
+    def test_other_path_hardlinked_to_twin_is_rejected(self):
+        for rel in ("OTHER.md", "agents.md", "Foo/AGENTS.md"):
+            with self.subTest(rel=rel):
+                twin = self.root.parent / ("twin-" + rel.replace("/", "-"))
+                twin.write_text("shared-agents-token", encoding="utf-8")
+                target = self.root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.hardlink_to(twin)
+                with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(twin)}):
+                    with self.assertRaises(VaultError):
+                        self.vault.read(rel)
+                    self.assertEqual(self.vault.search("shared-agents-token")["results"], [])
+                target.unlink()
+
+    def test_agents_hard_link_rejected_without_twin_env(self):
+        twin = self.root.parent / "agents-twin.md"
+        twin.write_text("shared-agents-token", encoding="utf-8")
+        (self.root / "AGENTS.md").hardlink_to(twin)
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": ""}):
+            with self.assertRaises(VaultError):
+                self.vault.read("AGENTS.md")
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": "agents-twin.md"}):
+            with self.assertRaises(VaultError):
+                self.vault.read("AGENTS.md")
+        with patch.dict(os.environ):
+            os.environ.pop("OBSIDIAN_AGENTS_TWIN", None)
+            with self.assertRaises(VaultError):
+                self.vault.read("AGENTS.md")
+            self.assertEqual(self.vault.search("shared-agents-token")["results"], [])
+
+    def test_agents_hard_link_rejected_when_twin_missing_or_different(self):
+        twin = self.root.parent / "agents-twin.md"
+        twin.write_text("shared-agents-token", encoding="utf-8")
+        (self.root / "AGENTS.md").hardlink_to(twin)
+        other = self.root.parent / "other.md"
+        other.write_text("different-inode", encoding="utf-8")
+        missing = self.root.parent / "missing-twin.md"
+        for label, configured in (("missing", missing), ("different", other)):
+            with self.subTest(twin=label):
+                with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(configured)}):
+                    with self.assertRaises(VaultError):
+                        self.vault.read("AGENTS.md")
+                    self.assertEqual(self.vault.search("shared-agents-token")["results"], [])
+
+    @unittest.skipUnless(os.name == "posix" or os.getenv("TEST_WINDOWS_SYMLINKS"), "Symlink permission required")
+    def test_agents_symlink_is_rejected(self):
+        twin = self.root.parent / "agents-twin.md"
+        twin.write_text("shared-agents-token", encoding="utf-8")
+        (self.root / "AGENTS.md").symlink_to(twin)
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(twin)}):
+            with self.assertRaises(VaultError):
+                self.vault.read("AGENTS.md")
+            self.assertEqual(self.vault.search("shared-agents-token")["results"], [])
+        real = self.root.parent / "real-agents.md"
+        real.write_text("shared-agents-token", encoding="utf-8")
+        (self.root / "AGENTS.md").unlink()
+        (self.root / "AGENTS.md").hardlink_to(real)
+        alias = self.root.parent / "twin-symlink"
+        alias.symlink_to(real)
+        with patch.dict(os.environ, {"OBSIDIAN_AGENTS_TWIN": str(alias)}):
+            with self.assertRaises(VaultError):
+                self.vault.read("AGENTS.md")
+
     @unittest.skipUnless(os.name == "posix" or os.getenv("TEST_WINDOWS_SYMLINKS"), "Symlink permission required")
     def test_directory_and_file_symlinks_are_rejected(self):
         outside = self.root.parent

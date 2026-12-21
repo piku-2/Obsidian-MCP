@@ -42,14 +42,38 @@ def scan_excluded(path):
     return parent == "AI/Muse/memory" and name.startswith("20") and name.lower().endswith(".md")
 
 
-def excluded_type(info):
+def _agents_twin_match(info, relpath):
+    # Vault root only. Foo/AGENTS.md and any other nlink stay forbidden.
+    if relpath != "AGENTS.md" or info.st_nlink != 2:
+        return False
+    if getattr(info, "st_file_attributes", 0) & 0x400 or stat.S_ISLNK(info.st_mode):
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    twin = os.environ.get("OBSIDIAN_AGENTS_TWIN", "")
+    if not twin or not os.path.isabs(twin):
+        return False
+    try:
+        other = os.lstat(twin)
+    except OSError:
+        return False
+    if getattr(other, "st_file_attributes", 0) & 0x400 or stat.S_ISLNK(other.st_mode):
+        return False
+    if not stat.S_ISREG(other.st_mode):
+        return False
+    return other.st_dev == info.st_dev and other.st_ino == info.st_ino
+
+
+def excluded_type(info, relpath=None):
+    # Directories legitimately have nlink >= 2. Do not treat that as a link.
     return (getattr(info, "st_file_attributes", 0) & 0x400
             or stat.S_ISLNK(info.st_mode)
             or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
-            or stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
+            or stat.S_ISREG(info.st_mode) and info.st_nlink != 1
+            and not _agents_twin_match(info, relpath))
 
 
-def checked_type(path):
+def checked_type(path, relpath=None):
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -58,7 +82,7 @@ def checked_type(path):
         raise VaultError("Reparse points are forbidden.")
     if stat.S_ISDIR(info.st_mode):
         return "directory"
-    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+    if stat.S_ISREG(info.st_mode) and (info.st_nlink == 1 or _agents_twin_match(info, relpath)):
         return "file"
     raise VaultError("Links and special files are forbidden.")
 
@@ -108,6 +132,38 @@ def atomic_write(path, data):
         Path(temporary).unlink(missing_ok=True)
 
 
+def _write_shared_agents(path, data):
+    # os.replace would leave the other hardlink name on the old inode.
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not _agents_twin_match(os.fstat(fd), "AGENTS.md"):
+            raise VaultError("Links and special files are forbidden.")
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            written = os.write(fd, view[offset:])
+            if written <= 0:
+                raise VaultError("Could not write note.")
+            offset += written
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _store(path, data, relpath):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None and _agents_twin_match(info, relpath):
+        _write_shared_agents(path, data)
+    else:
+        atomic_write(path, data)
+
+
 class Vault:
     def __init__(self, root):
         self.root = Path(root).absolute()
@@ -153,21 +209,21 @@ class Vault:
             if kind != "directory":
                 raise VaultError("Parent directory is missing or invalid.")
         target = current / parts[-1]
-        kind = checked_type(target)
+        kind = checked_type(target, name)
         if kind not in {None, "directory" if directory else "file"}:
             raise VaultError("Unexpected path type.")
         return target
 
     @staticmethod
-    def load(path, *, stable=None):
-        if checked_type(path) != "file":
+    def load(path, *, stable=None, relpath=None):
+        if checked_type(path, relpath) != "file":
             raise VaultError("Note not found.")
         def open_note(name, flags):
             return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
 
         with open(path, "rb", opener=open_note) as handle:
             opened = os.fstat(handle.fileno())
-            if not stat.S_ISREG(opened.st_mode) or excluded_type(opened):
+            if not stat.S_ISREG(opened.st_mode) or excluded_type(opened, relpath):
                 raise VaultError("Links and special files are forbidden.")
             if stable is not None and file_stamp(opened) != file_stamp(stable):
                 raise VaultError("Note changed during scan.")
@@ -196,7 +252,7 @@ class Vault:
         if metadata_only and (offset is not None or max_chars is not None):
             raise VaultError("Metadata-only reads do not accept a text range.")
         with self.lock():
-            data, content = self.load(self.path(path))
+            data, content = self.load(self.path(path), relpath=path)
             result = {"id": path, "title": Path(path).name,
                       "revision": revision(data), "append_only": append_only(content)}
             if metadata_only:
@@ -218,17 +274,17 @@ class Vault:
                 raise VaultError("Only the vault owner can set an append-only policy on disk.")
             target = self.path(path, create_parent=expected_revision is None)
             if expected_revision is None:
-                if checked_type(target) is not None:
+                if checked_type(target, path) is not None:
                     raise VaultError("Note already exists. Read its current revision.")
             else:
-                self.guard(*self.load(target), expected_revision)
-            atomic_write(target, data)
+                self.guard(*self.load(target, relpath=path), expected_revision)
+            _store(target, data, path)
             return {"path": path, "revision": revision(data)}
 
     def append(self, path, text, expected_revision):
         with self.lock():
             target = self.path(path)
-            data, content = self.load(target)
+            data, content = self.load(target, relpath=path)
             if revision(data) != expected_revision:
                 raise VaultError("Note changed. Read its current revision and retry.")
             if not text.strip():
@@ -243,7 +299,7 @@ class Vault:
             # An unclosed header must be fixed by the owner before it can accept appends.
             if OPENING.match(content) and not FRONTMATTER.match(content):
                 raise VaultError("The frontmatter is unclosed. Ask the vault owner to fix it.")
-            atomic_write(target, updated)
+            _store(target, updated, path)
             return {"path": path, "revision": revision(updated)}
 
     def search(self, query, limit=20, include_snippets=False):
@@ -314,9 +370,9 @@ class Vault:
                     continue
                 try:
                     info = node.lstat()
-                    if excluded_type(info) or name.casefold().startswith(".memory-mcp-"):
+                    if excluded_type(info, path) or name.casefold().startswith(".memory-mcp-"):
                         continue
-                    data, content = self.load(self.path(path), stable=info if on_error else None)
+                    data, content = self.load(self.path(path), stable=info if on_error else None, relpath=path)
                     if on_error and file_stamp(self.path(path).lstat()) != file_stamp(info):
                         raise VaultError("Note changed during scan.")
                 except (VaultError, OSError, UnicodeError) as error:
@@ -371,16 +427,16 @@ class Vault:
                     info = node.lstat()
                 except OSError:
                     continue
-                if stat.S_ISREG(info.st_mode) and not excluded_type(info):
+                if stat.S_ISREG(info.st_mode) and not excluded_type(info, path):
                     found.append(path)
         return found
 
     def move(self, path, destination, expected_revision):
         with self.lock():
             source = self.path(path)
-            self.guard(*self.load(source), expected_revision)
+            self.guard(*self.load(source, relpath=path), expected_revision)
             target = self.path(destination, create_parent=True)
-            if checked_type(target) is not None:
+            if checked_type(target, destination) is not None:
                 raise VaultError("Destination already exists.")
             source.rename(target)
             return {"path": destination, "revision": expected_revision}
@@ -388,7 +444,7 @@ class Vault:
     def trash(self, path, expected_revision):
         with self.lock():
             source = self.path(path)
-            self.guard(*self.load(source), expected_revision)
+            self.guard(*self.load(source, relpath=path), expected_revision)
             trash_id = uuid.uuid4().hex
             entry = self.state / trash_id
             entry.mkdir(mode=0o700)
@@ -407,7 +463,7 @@ class Vault:
             _, origin = self.load(entry / "origin.json")
             path = json.loads(origin)
             target = self.path(path, create_parent=True)
-            if checked_type(target) is not None:
+            if checked_type(target, path) is not None:
                 raise VaultError("Original path is occupied.")
             (entry / "note.md").rename(target)
             return {"path": path, "revision": revision(data)}

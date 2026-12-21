@@ -7,6 +7,7 @@ services:
     environment:
       VAULT_PATH: /vault
       FASTMCP_HOME: /oauth
+      OBSIDIAN_AGENTS_TWIN: /workspace-agents.md
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -21,6 +22,13 @@ services:
       - type: bind
         source: /opt/obsidian-mcp-state
         target: /oauth
+        bind:
+          create_host_path: false
+      # lstat twin of /vault/AGENTS.md. In-place writes go through the vault mount.
+      - type: bind
+        source: /home/watariku/hermes-workspace/AGENTS.md
+        target: /workspace-agents.md
+        read_only: true
         bind:
           create_host_path: false
   https:
