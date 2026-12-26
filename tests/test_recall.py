@@ -9,7 +9,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from backup import backup_recall
-from recall import archived_text, recall
+from recall import archived_text, collection_priority, recall
 from recall_store import add_seed, database, export_rows, restore_rows, scan
 from server import make_tools
 from vault import Vault, VaultError
@@ -184,6 +184,41 @@ class RecallTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0], count)
             self.assertEqual(conn.execute("SELECT body FROM source_versions WHERE version_id = ?",
                                           (old["version_id"],)).fetchone()[0], b"recallmarkerold")
+
+    def test_collection_priority_keeps_entertainment_searchable_and_ranks_canonical_notes(self):
+        self.assertEqual(collection_priority("AGENTS.md"), 0)
+        self.assertEqual(collection_priority("./MEMORY.md"), 0)
+        for path in ("Profile/profile.md", "Projects/project.md", "Automations/auto.md",
+                     "System/system.md", "./System/config.md"):
+            self.assertEqual(collection_priority(path), 0)
+        for path in ("AI/note.md", "Reference/note.md", "Tasks/note.md", "Inbox/note.md",
+                     "plain.md", None):
+            self.assertEqual(collection_priority(path), 1)
+        for path in ("Daily/2026-12-20.md", "Entertainment/film.md", "./Entertainment/film.md"):
+            self.assertEqual(collection_priority(path), 2)
+
+        entertainment = self.root / "Entertainment"
+        entertainment.mkdir()
+        (entertainment / "film.md").write_text("priorityentertainmentunique marker.\n", encoding="utf-8")
+        self.ingest()
+        only = self.query("priorityentertainmentunique", mode="history")
+        self.assertEqual(only["result"], "ok")
+        self.assertTrue(only["items"][0]["evidence"][0]["path"].startswith("Entertainment/"))
+
+        profile = self.root / "Profile"
+        profile.mkdir()
+        (profile / "profile.md").write_text("prioritycollectionshared marker.\n", encoding="utf-8")
+        (entertainment / "film2.md").write_text("prioritycollectionshared marker.\n", encoding="utf-8")
+        daily = self.root / "Daily"
+        daily.mkdir()
+        (daily / "2026-12-20.md").write_text("prioritycollectionshared marker.\n", encoding="utf-8")
+        self.ingest()
+        ranked = self.query("prioritycollectionshared", mode="history", max_items=5)
+        paths = [item["evidence"][0]["path"] for item in ranked["items"]]
+        self.assertEqual(ranked["result"], "ok")
+        self.assertEqual(paths[0], "Profile/profile.md")
+        self.assertTrue({"Profile/profile.md", "Entertainment/film2.md",
+                         "Daily/2026-12-20.md"}.issubset(set(paths)))
 
     def test_exclusions_and_read_failures_are_distinct_and_retryable(self):
         self.ingest(self.seed)

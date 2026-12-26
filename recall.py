@@ -46,6 +46,31 @@ def normalize(text):
     return unicodedata.normalize("NFKC", text).casefold().strip()
 
 
+def collection_priority(path: str) -> int:
+    if not isinstance(path, str) or not path:
+        return 1
+    while path.startswith("./"):
+        path = path[2:]
+    if "/" not in path and path in {"AGENTS.md", "MEMORY.md", "SOUL.md", "USER.md"}:
+        return 0
+    if path.startswith(("Profile/", "Projects/", "Automations/", "System/")):
+        return 0
+    if path.startswith(("Daily/", "Entertainment/")):
+        return 2
+    return 1
+
+
+def item_collection_tier(item):
+    evidence = item.get("evidence")
+    if not evidence:
+        return 1
+    if "claim_id" in item:
+        paths = [entry.get("path") for entry in evidence]
+    else:
+        paths = [evidence[0].get("path")]
+    return min(collection_priority(path) for path in paths)
+
+
 def notes_url(vault_name, path):
     return "obsidian://open?" + urlencode({"vault": vault_name, "file": path})
 
@@ -198,14 +223,24 @@ def load_encoder(directory):
     return SentenceTransformer(directory, device="cpu", local_files_only=True, trust_remote_code=False)
 
 
-def semantic_candidates(directory, query, texts):
+def semantic_candidates(directory, query, texts, paths=None):
     if not directory or not texts:
         return []
     try:
         model = load_encoder(directory)
         vectors = model.encode([query, *texts], normalize_embeddings=True)
         scores = vectors[1:] @ vectors[0]
-        return [int(index) for index in scores.argsort()[::-1] if scores[index] >= 0.55][:5]
+        ranked = [
+            int(index) for index in range(len(texts))
+            if scores[index] >= 0.55
+        ]
+        if paths is None:
+            paths = [None] * len(texts)
+        ranked.sort(key=lambda index: (
+            -round(float(scores[index]), 2),
+            collection_priority(paths[index] if index < len(paths) else None),
+        ))
+        return ranked[:5]
     except (ImportError, OSError, ValueError, RuntimeError):
         LOGGER.warning("Local recall embedding model unavailable. Using lexical search.")
         return []
@@ -250,10 +285,17 @@ def structured_candidates(conn, claims, query, embedding_model):
             and not any(word.isascii() or re.search(r"[ァ-ヶ]", word) for word in topics)):
         texts = [" ".join([claim["label"], claim["field"],
                            *(item["quote"] for item in claim["evidence"])]) for claim in scoped]
-        for index in semantic_candidates(embedding_model, query, texts):
+        paths = [
+            min((entry.get("path") for entry in claim["evidence"]),
+                key=collection_priority, default=None)
+            for claim in scoped
+        ]
+        for index in semantic_candidates(embedding_model, query, texts, paths):
             claim = scoped[index]
             matching_fields.add((claim["subject_id"], claim["field"]))
-    return [claim for claim in scoped if (claim["subject_id"], claim["field"]) in matching_fields], topics, aliases
+    matches = [claim for claim in scoped if (claim["subject_id"], claim["field"]) in matching_fields]
+    matches.sort(key=item_collection_tier)
+    return matches, topics, aliases
 
 
 def raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from, period_to):
@@ -325,6 +367,7 @@ def raw_matches(conn, query, topics, aliases, mode, as_of, known_on, period_from
                 if status:
                     item["recorded_status"] = status
                 matches.append(item)
+    matches.sort(key=item_collection_tier)
     return matches
 
 
@@ -475,6 +518,7 @@ def recall(path, vault_name, query, mode="auto", as_of=None, known_on=None, peri
     ):
         ambiguity = ambiguity or "Specify which subject you mean."
 
+    candidates.sort(key=item_collection_tier)
     truncated = len(candidates) > max_items
     items = candidates[:max_items]
     for item in items:
