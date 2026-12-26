@@ -481,6 +481,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
             "VAULT_PATH": root, "PUBLIC_BASE_URL": origin,
             "MCP_RECALL_DB": str(Path(root) / "recall.sqlite"),
+            "MCP_HTTP_STATELESS": "1", "MCP_HTTP_JSON_RESPONSE": "1",
+            "MCP_HTTP_TRANSPORT": "http",
             "GITHUB_OWNER_ID": "123", "GITHUB_CLIENT_ID": "fixture",
             "GITHUB_CLIENT_SECRET": "fixture", "MCP_SIGNING_KEY": "a" * 64,
             "MCP_CLIENT_REDIRECT_URIS": json.dumps([
