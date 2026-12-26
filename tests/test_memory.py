@@ -4,8 +4,10 @@ import json
 import os
 import re
 import sys
+import time
 import tempfile
 import unittest
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,10 +20,12 @@ from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken, OAuthProxy
 from fastmcp.server.auth.providers.github import GitHubTokenVerifier
+from mcp.shared.auth import OAuthToken
+from mcp.server.auth.provider import RefreshToken, TokenError
 
 from backup import backup, restore
 from recall_store import database
-from server import OwnerTokenVerifier, build_app, make_tools
+from server import OwnerTokenVerifier, ResilientOAuthProxy, build_app, make_tools, positive_int_env
 from vault import Vault, VaultError
 
 
@@ -247,6 +251,166 @@ class VaultTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def resilient_proxy_for_test(self, grace=120):
+        proxy = object.__new__(ResilientOAuthProxy)
+        proxy.refresh_replay_grace_seconds = grace
+        proxy.retry_attempts = 3
+        proxy.retry_backoff_seconds = 0
+        proxy.replay_cache_maxsize = 256
+        proxy._replay_cache = OrderedDict()
+        proxy._client_locks = OrderedDict()
+        proxy._lock_cache_maxsize = 256
+        proxy._sleep = AsyncMock()
+        proxy._logger = __import__("logging").getLogger(__name__)
+        return proxy
+
+    async def test_refresh_replay_grace_and_client_isolation(self):
+        proxy = self.resilient_proxy_for_test()
+        client = SimpleNamespace(client_id="client-a")
+        other = SimpleNamespace(client_id="client-b")
+        issued = OAuthToken(access_token="new-access", refresh_token="new-refresh",
+                            expires_in=7776000, scope="read:user")
+        refresh = RefreshToken(token="old-refresh", client_id="client-a",
+                               scopes=["read:user"], expires_at=2000000000)
+        key = proxy._replay_key("client-a", "old-refresh")
+        proxy._replay_cache[key] = {
+            "client_id": "client-a", "token": issued,
+            "scopes": ["read:user"], "expires_at": time.monotonic() + 120,
+        }
+
+        loaded = await proxy.load_refresh_token(client, "old-refresh")
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.scopes, ["read:user"])
+        with patch.object(OAuthProxy, "exchange_refresh_token", new_callable=AsyncMock) as upstream_exchange:
+            replayed = await proxy.exchange_refresh_token(client, refresh, ["read:user"])
+        self.assertEqual(replayed.model_dump(), issued.model_dump())
+        upstream_exchange.assert_not_awaited()
+        replayed.access_token = "mutated"
+        self.assertEqual(proxy._replay_cache[key]["token"].access_token, "new-access")
+
+        with patch.object(OAuthProxy, "load_refresh_token", new_callable=AsyncMock,
+                          return_value=None) as upstream_load:
+            self.assertIsNone(await proxy.load_refresh_token(other, "old-refresh"))
+            upstream_load.assert_awaited_once()
+
+    async def test_refresh_replay_expires(self):
+        proxy = self.resilient_proxy_for_test()
+        client = SimpleNamespace(client_id="client-a")
+        refresh = RefreshToken(token="old-refresh", client_id="client-a",
+                               scopes=["read:user"], expires_at=2000000000)
+        key = proxy._replay_key("client-a", "old-refresh")
+        proxy._replay_cache[key] = {
+            "client_id": "client-a", "token": OAuthToken(
+                access_token="new-access", refresh_token="new-refresh",
+                expires_in=7776000, scope="read:user",
+            ), "scopes": ["read:user"], "expires_at": time.monotonic() - 1,
+        }
+        with patch.object(OAuthProxy, "load_refresh_token", new_callable=AsyncMock,
+                          return_value=None) as upstream_load:
+            self.assertIsNone(await proxy.load_refresh_token(client, "old-refresh"))
+            upstream_load.assert_awaited_once()
+        self.assertNotIn(key, proxy._replay_cache)
+
+        sentinel = TokenError("invalid_grant", "expired replay must fall through")
+        with patch.object(OAuthProxy, "exchange_refresh_token", new_callable=AsyncMock,
+                          side_effect=sentinel) as upstream_exchange:
+            with self.assertRaises(TokenError):
+                await proxy.exchange_refresh_token(client, refresh, ["read:user"])
+        upstream_exchange.assert_awaited_once()
+
+    async def test_refresh_transient_retries_and_succeeds(self):
+        proxy = self.resilient_proxy_for_test()
+        client = SimpleNamespace(client_id="client-a")
+        refresh = RefreshToken(token="old-refresh", client_id="client-a",
+                               scopes=["read:user"], expires_at=2000000000)
+        issued = OAuthToken(access_token="new-access", refresh_token="new-refresh",
+                            expires_in=7776000, scope="read:user")
+        request = httpx.Request("POST", "https://github.com/login/oauth/access_token")
+        network_error = httpx.ConnectError("temporary", request=request)
+        failed = TokenError("invalid_grant", "Upstream refresh failed")
+
+        async def transient_then_success(*args, **kwargs):
+            if transient_then_success.calls == 0:
+                transient_then_success.calls += 1
+                raise failed from network_error
+            transient_then_success.calls += 1
+            return issued
+        transient_then_success.calls = 0
+        with patch.object(OAuthProxy, "exchange_refresh_token", new_callable=AsyncMock,
+                          side_effect=transient_then_success) as upstream:
+            result = await proxy.exchange_refresh_token(client, refresh, ["read:user"])
+        self.assertEqual(result.access_token, "new-access")
+        self.assertEqual(upstream.await_count, 2)
+
+    async def test_refresh_permanent_error_is_not_retried(self):
+        proxy = self.resilient_proxy_for_test()
+        client = SimpleNamespace(client_id="client-a")
+        refresh = RefreshToken(token="old-refresh", client_id="client-a",
+                               scopes=["read:user"], expires_at=2000000000)
+        request = httpx.Request("POST", "https://github.com/login/oauth/access_token")
+        response = httpx.Response(400, request=request)
+        http_error = httpx.HTTPStatusError("invalid grant", request=request, response=response)
+        failed = TokenError("invalid_grant", "Upstream refresh failed")
+
+        async def permanent(*args, **kwargs):
+            raise failed from http_error
+        with patch.object(OAuthProxy, "exchange_refresh_token",
+                          new_callable=AsyncMock, side_effect=permanent) as upstream:
+            with self.assertRaises(TokenError):
+                await proxy.exchange_refresh_token(client, refresh, ["read:user"])
+        self.assertEqual(upstream.await_count, 1)
+
+    async def test_refresh_http_5xx_retries_and_succeeds(self):
+        proxy = self.resilient_proxy_for_test()
+        client = SimpleNamespace(client_id="client-a")
+        refresh = RefreshToken(token="old-refresh", client_id="client-a",
+                               scopes=["read:user"], expires_at=2000000000)
+        issued = OAuthToken(access_token="new-access", refresh_token="new-refresh",
+                            expires_in=7776000, scope="read:user")
+        request = httpx.Request("POST", "https://github.com/login/oauth/access_token")
+        response = httpx.Response(503, request=request)
+        http_error = httpx.HTTPStatusError("unavailable", request=request, response=response)
+        failed = TokenError("invalid_grant", "Upstream refresh failed")
+
+        async def transient_5xx_then_success(*args, **kwargs):
+            if transient_5xx_then_success.calls == 0:
+                transient_5xx_then_success.calls += 1
+                raise failed from http_error
+            return issued
+        transient_5xx_then_success.calls = 0
+        with patch.object(OAuthProxy, "exchange_refresh_token", new_callable=AsyncMock,
+                          side_effect=transient_5xx_then_success) as upstream:
+            result = await proxy.exchange_refresh_token(client, refresh, ["read:user"])
+        self.assertEqual(result.access_token, "new-access")
+        self.assertEqual(upstream.await_count, 2)
+
+    async def test_refresh_retries_exhausted(self):
+        proxy = self.resilient_proxy_for_test()
+        client = SimpleNamespace(client_id="client-a")
+        refresh = RefreshToken(token="old-refresh", client_id="client-a",
+                               scopes=["read:user"], expires_at=2000000000)
+        request = httpx.Request("POST", "https://github.com/login/oauth/access_token")
+        network_error = httpx.ReadTimeout("timeout", request=request)
+        failed = TokenError("invalid_grant", "Upstream refresh failed")
+
+        async def exhausted(*args, **kwargs):
+            raise failed from network_error
+        with patch.object(OAuthProxy, "exchange_refresh_token", new_callable=AsyncMock,
+                          side_effect=exhausted) as upstream:
+            with self.assertRaises(TokenError):
+                await proxy.exchange_refresh_token(client, refresh, ["read:user"])
+        self.assertEqual(upstream.await_count, 3)
+
+    def test_access_expiry_env_and_verifier_ttl(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(positive_int_env("MCP_ACCESS_TOKEN_EXPIRY_SECONDS", 7776000), 7776000)
+        with patch.dict(os.environ, {"MCP_ACCESS_TOKEN_EXPIRY_SECONDS": "42"}, clear=True):
+            self.assertEqual(positive_int_env("MCP_ACCESS_TOKEN_EXPIRY_SECONDS", 7776000), 42)
+        with patch.dict(os.environ, {"MCP_ACCESS_TOKEN_EXPIRY_SECONDS": "0"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "MCP_ACCESS_TOKEN_EXPIRY_SECONDS"):
+                positive_int_env("MCP_ACCESS_TOKEN_EXPIRY_SECONDS", 7776000)
+        self.assertEqual(OwnerTokenVerifier("123")._cache._ttl, 300)
+
     def test_http_requires_github_oauth_credentials(self):
         for key in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"):
             with self.subTest(key=key), patch.dict(os.environ, {

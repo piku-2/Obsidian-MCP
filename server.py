@@ -1,18 +1,24 @@
 """Single-owner Obsidian MCP over stdio or Streamable HTTP."""
 
 import argparse
+import asyncio
+import hashlib
 import json
 import logging
 import os
 import sqlite3
+import time
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+import httpx
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import OAuthProxy
 from fastmcp.server.auth.providers.github import GitHubTokenVerifier
+from mcp.server.auth.provider import RefreshToken, TokenError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from recall import archived_text, recall as recall_memory
@@ -44,9 +50,179 @@ class ConnectionLogMiddleware:
         await self.app(scope, receive, log_response)
 
 
+def positive_int_env(name, default):
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a positive integer.") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+class ResilientOAuthProxy(OAuthProxy):
+    def __init__(
+        self,
+        *args,
+        refresh_replay_grace_seconds=None,
+        retry_attempts=3,
+        retry_backoff_seconds=0.5,
+        replay_cache_maxsize=256,
+        lock_cache_maxsize=256,
+        sleep=None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.refresh_replay_grace_seconds = (
+            refresh_replay_grace_seconds
+            if refresh_replay_grace_seconds is not None
+            else positive_int_env("MCP_REFRESH_REPLAY_GRACE_SECONDS", 120)
+        )
+        if self.refresh_replay_grace_seconds <= 0:
+            raise ValueError("refresh_replay_grace_seconds must be positive")
+        if retry_attempts <= 0:
+            raise ValueError("retry_attempts must be positive")
+        if retry_backoff_seconds < 0:
+            raise ValueError("retry_backoff_seconds must not be negative")
+        self.retry_attempts = retry_attempts
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self.replay_cache_maxsize = replay_cache_maxsize
+        self._replay_cache = OrderedDict()
+        self._client_locks = OrderedDict()
+        self._lock_cache_maxsize = lock_cache_maxsize
+        self._sleep = sleep or asyncio.sleep
+        self._logger = logging.getLogger(__name__)
+
+    @staticmethod
+    def _replay_key(client_id, refresh_token):
+        return hashlib.sha256(f"{client_id}:{refresh_token}".encode()).hexdigest()
+
+    @staticmethod
+    def _copy_oauth_token(token):
+        if hasattr(token, "model_copy"):
+            return token.model_copy(deep=True)
+        return token
+
+    def _get_client_lock(self, client_id):
+        lock = self._client_locks.get(client_id)
+        if lock is not None:
+            self._client_locks.move_to_end(client_id)
+            return lock
+        lock = asyncio.Lock()
+        self._client_locks[client_id] = lock
+        self._client_locks.move_to_end(client_id)
+        if len(self._client_locks) > self._lock_cache_maxsize:
+            self._client_locks.popitem(last=False)
+        return lock
+
+    def _prune_replay_cache(self):
+        now = time.monotonic()
+        expired = [key for key, entry in self._replay_cache.items() if entry["expires_at"] <= now]
+        for key in expired:
+            del self._replay_cache[key]
+
+    def _cached_replay(self, client_id, refresh_token):
+        self._prune_replay_cache()
+        entry = self._replay_cache.get(self._replay_key(client_id, refresh_token))
+        if entry is None or entry["client_id"] != client_id:
+            return None
+        self._replay_cache.move_to_end(self._replay_key(client_id, refresh_token))
+        return entry
+
+    async def load_refresh_token(self, client, refresh_token):
+        client_id = client.client_id
+        entry = self._cached_replay(client_id, refresh_token)
+        if entry is not None:
+            return RefreshToken(
+                token=refresh_token,
+                client_id=client_id,
+                scopes=list(entry["scopes"]),
+                expires_at=int(time.time()) + max(
+                    1, int(entry["expires_at"] - time.monotonic())
+                ),
+            )
+        return await super().load_refresh_token(client, refresh_token)
+
+    @staticmethod
+    def _is_transient_refresh_error(error):
+        if isinstance(error, httpx.RequestError):
+            return True
+        if isinstance(error, httpx.HTTPStatusError):
+            return error.response.status_code >= 500
+        status = getattr(error, "status_code", None)
+        if status is None:
+            response = getattr(error, "response", None)
+            status = getattr(response, "status_code", None)
+        if isinstance(status, int):
+            return status >= 500
+        error_code = getattr(error, "error", None) or getattr(error, "code", None)
+        if isinstance(error_code, str):
+            return error_code.lower() in {"server_error", "temporarily_unavailable"}
+        return error.__class__.__name__.lower() in {
+            "servererror",
+            "server_error",
+            "temporarilyunavailable",
+            "temporarily_unavailable",
+        }
+
+    async def exchange_refresh_token(self, client, refresh_token, scopes):
+        client_id = client.client_id
+        entry = self._cached_replay(client_id, refresh_token.token)
+        if entry is not None:
+            return self._copy_oauth_token(entry["token"])
+
+        lock = self._get_client_lock(client_id)
+        async with lock:
+            entry = self._cached_replay(client_id, refresh_token.token)
+            if entry is not None:
+                return self._copy_oauth_token(entry["token"])
+
+            last_error = None
+            for attempt in range(self.retry_attempts):
+                try:
+                    issued = await super().exchange_refresh_token(client, refresh_token, scopes)
+                except Exception as error:
+                    last_error = error
+                    cause = getattr(error, "__cause__", None) or error
+                    if not self._is_transient_refresh_error(cause):
+                        raise
+                    if attempt + 1 >= self.retry_attempts:
+                        raise
+                    delay = self.retry_backoff_seconds * (2 ** attempt)
+                    prefix = hashlib.sha256(
+                        f"{client_id}:{refresh_token.token}".encode()
+                    ).hexdigest()[:8]
+                    self._logger.warning(
+                        "Transient upstream refresh retry %d/%d for client=%s token_hash=%s",
+                        attempt + 2,
+                        self.retry_attempts,
+                        client_id,
+                        prefix,
+                    )
+                    if delay:
+                        await self._sleep(delay)
+                else:
+                    key = self._replay_key(client_id, refresh_token.token)
+                    scope_list = issued.scope.split() if issued.scope else list(scopes)
+                    self._prune_replay_cache()
+                    self._replay_cache[key] = {
+                        "client_id": client_id,
+                        "token": self._copy_oauth_token(issued),
+                        "scopes": list(scope_list),
+                        "expires_at": time.monotonic() + self.refresh_replay_grace_seconds,
+                    }
+                    self._replay_cache.move_to_end(key)
+                    while len(self._replay_cache) > self.replay_cache_maxsize:
+                        self._replay_cache.popitem(last=False)
+                    return self._copy_oauth_token(issued)
+
+            raise last_error
+
+
 class OwnerTokenVerifier(GitHubTokenVerifier):
     def __init__(self, owner_id):
-        super().__init__(required_scopes=["read:user"], cache_ttl_seconds=30)
+        super().__init__(required_scopes=["read:user"], cache_ttl_seconds=300)
         self.owner_id = owner_id
 
     async def verify_token(self, token):
@@ -216,7 +392,9 @@ def build_app():
         for uri in redirects
     ):
         raise ValueError("MCP_CLIENT_REDIRECT_URIS must be a JSON list of allowed callback URLs.")
-    auth = OAuthProxy(
+    access_token_expiry_seconds = positive_int_env("MCP_ACCESS_TOKEN_EXPIRY_SECONDS", 7776000)
+    refresh_replay_grace_seconds = positive_int_env("MCP_REFRESH_REPLAY_GRACE_SECONDS", 120)
+    auth = ResilientOAuthProxy(
         upstream_authorization_endpoint="https://github.com/login/oauth/authorize",
         upstream_token_endpoint="https://github.com/login/oauth/access_token",
         upstream_client_id=github_credentials["GITHUB_CLIENT_ID"],
@@ -227,15 +405,35 @@ def build_app():
         jwt_signing_key=signing_key,
         require_authorization_consent=True,
         forward_resource=False,
-        fastmcp_access_token_expiry_seconds=3600,
+        fastmcp_access_token_expiry_seconds=access_token_expiry_seconds,
+        refresh_replay_grace_seconds=refresh_replay_grace_seconds,
         enable_cimd=False,
     )
     vault = Vault(Path(os.environ.get("VAULT_PATH", "/vault")))
     recall_db = os.environ.get("MCP_RECALL_DB")
+
+    # Keep FastMCP's default streamable-http JSON behaviour for unit tests.
+    # Gemini's MCP client appears to wait for streaming "terminal" events,
+    # so we allow overriding HTTP transport response mode via env vars.
+    http_stateless = os.environ.get("MCP_HTTP_STATELESS", "1") not in {"0", "false", "False"}
+    http_json_response = os.environ.get("MCP_HTTP_JSON_RESPONSE", "1") not in {"0", "false", "False"}
+
+    http_transport = os.environ.get("MCP_HTTP_TRANSPORT", "http").strip().lower()
+    if http_transport not in {"http", "streamable-http", "sse"}:
+        http_transport = "http"
+
     app = make_tools(
-        vault, auth, recall_db=recall_db, index_path=configured_index_path(recall_db),
+        vault,
+        auth,
+        recall_db=recall_db,
+        index_path=configured_index_path(recall_db),
         embedding_model=os.environ.get("MCP_RECALL_EMBEDDING_MODEL"),
-    ).http_app(path="/mcp", stateless_http=True, json_response=True)
+    ).http_app(
+        path="/mcp",
+        stateless_http=http_stateless,
+        json_response=http_json_response,
+        transport=http_transport,
+    )
     return TrustedHostMiddleware(app, allowed_hosts=[url.hostname])
 
 
