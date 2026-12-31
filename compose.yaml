@@ -15,7 +15,7 @@ services:
     security_opt: [no-new-privileges:true]
     volumes:
       - type: bind
-        source: /home/watariku/memory
+        source: "${MCP_VAULT_DIR:?Set MCP_VAULT_DIR}"
         target: /vault
         bind:
           create_host_path: false
@@ -26,7 +26,7 @@ services:
           create_host_path: false
       # lstat twin of /vault/AGENTS.md. In-place writes go through the vault mount.
       - type: bind
-        source: /home/watariku/hermes-workspace/AGENTS.md
+        source: "${MCP_AGENTS_TWIN_PATH:?Set MCP_AGENTS_TWIN_PATH}"
         target: /workspace-agents.md
         read_only: true
         bind:
@@ -54,12 +54,12 @@ services:
     command: ["python", "backup.py", "backup", "/vault", "/backups", "--recall-db", "/recall-state/recall.sqlite"]
     volumes:
       - type: bind
-        source: /home/watariku/memory
+        source: "${MCP_VAULT_DIR:?Set MCP_VAULT_DIR}"
         target: /vault
         bind:
           create_host_path: false
       - type: bind
-        source: "${MCP_BACKUP_DIR:-/home/watariku/memory-backups}"
+        source: "${MCP_BACKUP_DIR:-/opt/memory-backups}"
         target: /backups
         bind:
           create_host_path: false
